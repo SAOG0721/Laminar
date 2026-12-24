@@ -75,6 +75,9 @@ GPU_BENCH_RESOLUTIONS = [
 # visual_tier: "focus" (v0.3 bold solid), "semi" (v0.2 medium semi-transparent),
 #              "hollow" (v0.1 small hollow), "vendor" (NVOF/AMDOF/External), "ref" (OpenCV/Zero)
 FAMILY_STYLES: Dict[str, Tuple[str, str, str]] = {
+    "Laminar v0.4 (DIS++)": ("#00e5ff", "o", "focus_v04"),
+    "Laminar v0.4 (CPM)": ("#3b82f6", "D", "focus_v04"),
+    "Laminar v0.4 (CPM-LK)": ("#e879f9", "s", "focus_v04"),
     "Laminar v0.3 (DIS++)": ("#00e5ff", "o", "focus"),
     "Laminar v0.3 (CPM)": ("#3b82f6", "D", "focus"),
     "Laminar v0.3 (CPM-LK)": ("#e879f9", "s", "focus"),
@@ -103,6 +106,9 @@ REPRESENTATIVE_STRIP_PRIORITY: Tuple[str, ...] = (
     "nvof_highest_quality",
     "amdof_quality",
     "amdof_higher_quality",
+    "laminar_v04_dis_pp_balanced",
+    "laminar_v04_dis_pp_quality",
+    "laminar_v04_cpm_lk_quality",
     "laminar_v03_dis_pp_balanced",
     "laminar_v03_cpm_lk_balanced",
     "laminar_v03_cpm_lk_quality",
@@ -153,8 +159,16 @@ def _family_style(family: str) -> Tuple[str, str, str]:
     return FAMILY_STYLES.get(family, ("#38bdf8", "h", "vendor"))
 
 
-def _effective_visual_tier(tier: str, has_v03: bool) -> str:
-    """Promote v0.2 'semi' to 'focus' when rendering legacy scorecards that contain no v0.3 methods."""
+def _effective_visual_tier(tier: str, has_v03: bool, has_v04: bool = False) -> str:
+    """Resolve visual hierarchy tier cleanly across v0.1..v0.4 scorecards."""
+    if tier == "focus_v04":
+        return "focus"
+    if has_v04:
+        if tier == "focus":
+            return "semi"
+        if tier == "semi":
+            return "hollow"
+        return tier
     if tier == "semi" and not has_v03:
         return "focus"
     return tier
@@ -162,6 +176,15 @@ def _effective_visual_tier(tier: str, has_v03: bool) -> str:
 
 def _short_method_label(method_name: str) -> str:
     known = {
+        "laminar_v04_dis_pp_fast": "v0.4 DIS++ Fast",
+        "laminar_v04_dis_pp_balanced": "v0.4 DIS++ Bal",
+        "laminar_v04_dis_pp_quality": "v0.4 DIS++ Qual",
+        "laminar_v04_cpm_fast": "v0.4 CPM Fast",
+        "laminar_v04_cpm_balanced": "v0.4 CPM Bal",
+        "laminar_v04_cpm_quality": "v0.4 CPM Qual",
+        "laminar_v04_cpm_lk_fast": "v0.4 CPM-LK Fast",
+        "laminar_v04_cpm_lk_balanced": "v0.4 CPM-LK Bal",
+        "laminar_v04_cpm_lk_quality": "v0.4 CPM-LK Qual",
         "laminar_v03_dis_pp_fast": "v0.3 DIS++ Fast",
         "laminar_v03_dis_pp_balanced": "v0.3 DIS++ Bal",
         "laminar_v03_dis_pp_quality": "v0.3 DIS++ Qual",
@@ -349,6 +372,7 @@ def find_version_trajectory_pairs(
         by_variant.setdefault(variant, {})[ver] = m
 
     for src_k, dst_k, src_lbl, dst_lbl in (
+        ("v03", "v04", "v0.3", "v0.4"),
         ("v02", "v03", "v0.2", "v0.3"),
         ("v01", "v02", "v0.1", "v0.2"),
         ("v01", "v03", "v0.1", "v0.3"),
@@ -976,6 +1000,7 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
     methods = _sort_methods_by_family(list(scorecard.get("methods", {}).keys()), scorecard)
     gpu_perf = scorecard.get("gpu_perf", {})
     has_gpu_1080 = any("1080p" in rmap for rmap in gpu_perf.values())
+    has_v04 = any(_method_family(m, scorecard["methods"].get(m)).startswith("Laminar v0.4") for m in methods)
     has_v03 = any(_method_family(m, scorecard["methods"].get(m)).startswith("Laminar v0.3") for m in methods)
     traj_src_lbl, traj_dst_lbl, traj_pairs = find_version_trajectory_pairs(methods)
     s2_scd_flags = detect_s2_scd_zeroing_methods(scorecard)
@@ -1206,7 +1231,7 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
             if tier == "hollow":
                 ax.scatter(
                     [p["x"]], [p["y"]],
-                    s=58 if has_v03 else 78,
+                    s=54 if (has_v03 or has_v04) else 78,
                     facecolors="#0f141b",
                     edgecolors=p["color"],
                     marker=p["marker"],
@@ -1284,7 +1309,7 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
                 continue
         fam = _method_family(m, mdata)
         col, mk, raw_tier = _family_style(fam)
-        tier = _effective_visual_tier(raw_tier, has_v03)
+        tier = _effective_visual_tier(raw_tier, has_v03, has_v04)
         core_ms = t1080.get("core_kernel_ms_p50")
         lbl = f"{_short_method_label(m)}"
         if core_ms is not None and abs(float(lat) - float(core_ms)) >= 0.03:
@@ -1333,7 +1358,7 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
                 continue
         fam = _method_family(m, mdata)
         col, mk, raw_tier = _family_style(fam)
-        tier = _effective_visual_tier(raw_tier, has_v03)
+        tier = _effective_visual_tier(raw_tier, has_v03, has_v04)
         core_ms = t1080.get("core_kernel_ms_p50")
         pts_b.append({
             "name": m, "x": float(lat), "y": float(stress), "core_x": core_ms,
@@ -1360,7 +1385,7 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
             continue
         fam = _method_family(m, mdata)
         col, mk, raw_tier = _family_style(fam)
-        tier = _effective_visual_tier(raw_tier, has_v03)
+        tier = _effective_visual_tier(raw_tier, has_v03, has_v04)
         if m == "zero":
             lbl = "Zero (平凡零解)"
         elif m in s2_scd_flags:
@@ -1403,7 +1428,7 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
             continue
         fam = _method_family(m, mdata)
         col, mk, raw_tier = _family_style(fam)
-        tier = _effective_visual_tier(raw_tier, has_v03)
+        tier = _effective_visual_tier(raw_tier, has_v03, has_v04)
         pts_d.append({
             "name": m, "x": float(bepe), "y": float(thin),
             "family": fam, "color": col, "marker": mk, "tier": tier, "label": _short_method_label(m),
@@ -1426,7 +1451,7 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
     ]
     for fam in ordered_fams:
         col, mk, raw_tier = _family_style(fam)
-        tier = _effective_visual_tier(raw_tier, has_v03)
+        tier = _effective_visual_tier(raw_tier, has_v03, has_v04)
         if tier == "hollow":
             legend_handles.append(
                 Line2D([0], [0], marker=mk, color="none", markerfacecolor="#0f141b", markeredgecolor=col,
@@ -1453,11 +1478,12 @@ def build_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Path:
                label="帕累托前沿 | Pareto Frontier (★)")
     )
     if has_any_traj_arrow and traj_src_lbl and traj_dst_lbl:
+        arr_c = "#00e5ff" if traj_dst_lbl in ("v0.3", "v0.4") else "#38bdf8"
         legend_handles.append(
-            Line2D([0], [0], linestyle="-", color="#00e5ff" if traj_dst_lbl == "v0.3" else "#38bdf8",
+            Line2D([0], [0], linestyle="-", color=arr_c,
                    linewidth=1.6, marker=">",
-                   markerfacecolor="#00e5ff" if traj_dst_lbl == "v0.3" else "#38bdf8",
-                   markeredgecolor="#00e5ff" if traj_dst_lbl == "v0.3" else "#38bdf8",
+                   markerfacecolor=arr_c,
+                   markeredgecolor=arr_c,
                    markersize=5.8,
                    label=f"{traj_src_lbl} → {traj_dst_lbl} 演进轨迹 | Trajectory")
         )
@@ -1520,11 +1546,17 @@ def build_gpu_scaling_chart(scorecard: Dict[str, Any], out_path: Path) -> Option
             break
 
     n = len(gpu_methods)
+    has_v04_gpu = any(
+        _method_family(m, scorecard.get("methods", {}).get(m)).startswith("Laminar v0.4")
+        for m in gpu_methods
+    )
     has_v03_gpu = any(
         _method_family(m, scorecard.get("methods", {}).get(m)).startswith("Laminar v0.3")
         for m in gpu_methods
     )
-    fig_h = max(6.8, 0.46 * n + 2.8)
+    focus_prefix_gpu = "Laminar v0.4" if has_v04_gpu else "Laminar v0.3"
+    semi_prefix_gpu = "Laminar v0.3" if has_v04_gpu else "Laminar v0.2"
+    fig_h = max(6.8, 0.44 * n + 2.8)
     fig, (ax_lat, ax_vram) = plt.subplots(
         1, 2, figsize=(17.0, fig_h), dpi=150, sharey=True,
         gridspec_kw={"width_ratios": [1.75, 1.0]},
@@ -1572,13 +1604,13 @@ def build_gpu_scaling_chart(scorecard: Dict[str, Any], out_path: Path) -> Option
         for idx, (bar, vf) in enumerate(zip(bars, vals)):
             m_id = gpu_methods[idx]
             fam = _method_family(m_id, scorecard.get("methods", {}).get(m_id))
-            if baselines.is_laminar_v01(m_id):
+            if baselines.is_laminar_v01(m_id) or (has_v04_gpu and fam.startswith("Laminar v0.2")):
                 bar.set_alpha(0.45)
                 bar.set_hatch("///")
-            elif has_v03_gpu and fam.startswith("Laminar v0.2"):
+            elif (has_v04_gpu or has_v03_gpu) and fam.startswith(semi_prefix_gpu):
                 bar.set_alpha(0.64)
                 bar.set_hatch("..")
-            elif fam.startswith("Laminar v0.3"):
+            elif fam.startswith(focus_prefix_gpu):
                 bar.set_alpha(0.98)
                 bar.set_edgecolor("#ffffff")
                 bar.set_linewidth(0.55)
@@ -1586,8 +1618,8 @@ def build_gpu_scaling_chart(scorecard: Dict[str, Any], out_path: Path) -> Option
                 ax_lat.text(
                     vf + max_lat * 0.018, bar.get_y() + bar.get_height() * 0.5,
                     f"{vf:.2f}", va="center", ha="left",
-                    color="#f8fafc" if fam.startswith("Laminar v0.3") else "#cbd5e1",
-                    fontsize=7.3, fontweight="bold" if fam.startswith("Laminar v0.3") else "normal",
+                    color="#f8fafc" if fam.startswith(focus_prefix_gpu) else "#cbd5e1",
+                    fontsize=7.3, fontweight="bold" if fam.startswith(focus_prefix_gpu) else "normal",
                 )
         if core_pts_x:
             ax_lat.scatter(
@@ -1616,13 +1648,13 @@ def build_gpu_scaling_chart(scorecard: Dict[str, Any], out_path: Path) -> Option
     for idx, (bar, vv) in enumerate(zip(vbars, vram_vals)):
         m_id = gpu_methods[idx]
         fam = _method_family(m_id, scorecard.get("methods", {}).get(m_id))
-        if baselines.is_laminar_v01(m_id):
+        if baselines.is_laminar_v01(m_id) or (has_v04_gpu and fam.startswith("Laminar v0.2")):
             bar.set_alpha(0.42)
             bar.set_hatch("///")
-        elif has_v03_gpu and fam.startswith("Laminar v0.2"):
+        elif (has_v04_gpu or has_v03_gpu) and fam.startswith(semi_prefix_gpu):
             bar.set_alpha(0.62)
             bar.set_hatch("..")
-        elif fam.startswith("Laminar v0.3"):
+        elif fam.startswith(focus_prefix_gpu):
             bar.set_alpha(0.98)
             bar.set_linewidth(0.85)
         if vv > 0.0:
@@ -1644,9 +1676,9 @@ def build_gpu_scaling_chart(scorecard: Dict[str, Any], out_path: Path) -> Option
     ax_lat.set_yticklabels(y_labels, color="#f1f5f9", fontsize=8.0 if n > 20 else 8.4, fontweight="bold")
     for tick_lbl, m_id in zip(ax_lat.get_yticklabels(), gpu_methods):
         fam = _method_family(m_id, scorecard.get("methods", {}).get(m_id))
-        if fam.startswith("Laminar v0.3"):
+        if fam.startswith(focus_prefix_gpu):
             tick_lbl.set_color("#67e8f9" if "DIS++" in fam else "#f0abfc")
-        elif baselines.is_laminar_v01(m_id):
+        elif baselines.is_laminar_v01(m_id) or (has_v04_gpu and fam.startswith("Laminar v0.2")):
             tick_lbl.set_color("#94a3b8")
     ax_lat.invert_yaxis()
 
@@ -1663,15 +1695,15 @@ def build_gpu_scaling_chart(scorecard: Dict[str, Any], out_path: Path) -> Option
             Line2D([0], [0], marker="D", color="none", markerfacecolor="#fef08a",
                    markeredgecolor="#0f141b", markersize=6.5, label="Core 核心耗时 (D3D12_OF_Core)")
         )
-    if has_v03_gpu and any(_method_family(m, scorecard.get("methods", {}).get(m)).startswith("Laminar v0.2") for m in gpu_methods):
+    if (has_v04_gpu or has_v03_gpu) and any(_method_family(m, scorecard.get("methods", {}).get(m)).startswith(semi_prefix_gpu) for m in gpu_methods):
         lat_handles.append(
             mpatches.Patch(facecolor="#64748b", edgecolor="#cbd5e1", hatch="..", alpha=0.65,
-                           label="点纹 = Laminar v0.2 参考")
+                           label=f"点纹 = {semi_prefix_gpu} 参考")
         )
-    if any(baselines.is_laminar_v01(m) for m in gpu_methods):
+    if any(baselines.is_laminar_v01(m) or (has_v04_gpu and _method_family(m, scorecard.get("methods", {}).get(m)).startswith("Laminar v0.2")) for m in gpu_methods):
         lat_handles.append(
             mpatches.Patch(facecolor="#64748b", edgecolor="#cbd5e1", hatch="///", alpha=0.50,
-                           label="斜线 = Laminar v0.1 参考")
+                           label="斜线 = Laminar v0.1/v0.2 参考" if has_v04_gpu else "斜线 = Laminar v0.1 参考")
         )
 
     gpu_tag = f" ({gpu_name})" if gpu_name else ""
@@ -2011,12 +2043,14 @@ def build_html_report(
             return "worst"
         return ""
 
+    has_v04_html = any(_method_family(m, scorecard["methods"].get(m)).startswith("Laminar v0.4") for m in methods)
     has_v03_html = any(_method_family(m, scorecard["methods"].get(m)).startswith("Laminar v0.3") for m in methods)
+    focus_prefix_html = "Laminar v0.4" if has_v04_html else "Laminar v0.3"
 
     def _fam_badge(mname: str) -> str:
         fam = _method_family(mname, scorecard["methods"].get(mname))
         col, _, raw_tier = _family_style(fam)
-        tier = _effective_visual_tier(raw_tier, has_v03_html)
+        tier = _effective_visual_tier(raw_tier, has_v03_html, has_v04_html)
         if tier == "hollow":
             bg, dash, extra = "transparent", "dashed", "opacity:0.78;"
         elif tier == "semi":
@@ -2136,7 +2170,7 @@ def build_html_report(
         row_classes: List[str] = []
         if prev_fam is not None and fam != prev_fam:
             row_classes.append("fam-sep")
-        if fam.startswith("Laminar v0.3"):
+        if fam.startswith(focus_prefix_html):
             row_classes.append("row-v03")
         row_cls = " ".join(row_classes)
         prev_fam = fam

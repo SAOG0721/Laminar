@@ -89,7 +89,10 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
 
     const bool initWeights = (g_passFlags & 1u) != 0u;
     const bool inlineL3Aux = (g_passFlags & 2u) != 0u;
-    const bool highFlicker = (meta.flickerFloor > 0.020f);
+    const float prevGSpd   = (g_frameMeta[1].sceneCutFlag == 0u)
+        ? length(SanitizeFlow(float2(g_frameMeta[1].globalMvX, g_frameMeta[1].globalMvY)))
+        : 0.0f;
+    const bool highFlicker = (meta.flickerFloor > 0.020f) && (prevGSpd < 1.0f);
     int2 tileOrigin = int2(gid.xy) * 16 - int2(1, 1);
     int2 maxC       = int2(g_dims) - int2(1, 1);
 
@@ -183,6 +186,20 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
 
     static const int2 kDir4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 
+    // Hoist static 4-direction color edgeStop * 0.992 weights into a scalar float4 (ZERO indexableTemp spill!)
+    // OUT of the 8-iter LDS loop (cuts 32 exp() + 32 ColorDiffYCoCg() -> 4 exp() per thread!).
+    float4 edgeW = float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (origW < 0.50f) {
+        float cs0 = ColorDiffYCoCg(curC, s_fpCol[ly][lx - 1]);
+        float cs1 = ColorDiffYCoCg(curC, s_fpCol[ly][lx + 1]);
+        float cs2 = ColorDiffYCoCg(curC, s_fpCol[ly - 1][lx]);
+        float cs3 = ColorDiffYCoCg(curC, s_fpCol[ly + 1][lx]);
+        edgeW.x = (cs0 > 0.070f) ? 0.0f : (0.992f * exp(-cs0 * 36.0f));
+        edgeW.y = (cs1 > 0.070f) ? 0.0f : (0.992f * exp(-cs1 * 36.0f));
+        edgeW.z = (cs2 > 0.070f) ? 0.0f : (0.992f * exp(-cs2 * 36.0f));
+        edgeW.w = (cs3 > 0.070f) ? 0.0f : (0.992f * exp(-cs3 * 36.0f));
+    }
+
     // Pure-LDS 1-pixel-step geodesic wavefront iterations (0 global traffic inside loop!).
     [loop]
     for (uint iter = 0u; iter < g_numLdsIters; ++iter) {
@@ -193,16 +210,11 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         if (origW < 0.50f) {
             [unroll]
             for (int d = 0; d < 4; ++d) {
-                int nx = lx + kDir4[d].x;
-                int ny = ly + kDir4[d].y;
-                float nW = s_fpW[ny][nx];
-                // Propagated weight capped <= 0.495 so anchors (>= 0.50) are strictly immune.
-                float propW = min(nW, 0.495f) * 0.992f;
-                if (propW > nextW * 1.004f) {
-                    float colStep = ColorDiffYCoCg(curC, s_fpCol[ny][nx]);
-                    // Strict 1-pixel hard edge stop: IMPOSSIBLE to jump across 1px outlines or HUD borders!
-                    float edgeStop = (colStep > 0.070f) ? 0.0f : exp(-colStep * 36.0f);
-                    propW *= edgeStop;
+                float eMul = (d == 0) ? edgeW.x : ((d == 1) ? edgeW.y : ((d == 2) ? edgeW.z : edgeW.w));
+                if (eMul > 0.0f) {
+                    int nx = lx + kDir4[d].x;
+                    int ny = ly + kDir4[d].y;
+                    float propW = min(s_fpW[ny][nx], 0.495f) * eMul;
                     if (propW > nextW * 1.004f) {
                         float2 nV = s_fpFlow[ny][nx];
                         if (length(nV - nextV) < 1.25f && nextW > 0.05f) {

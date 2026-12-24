@@ -161,6 +161,7 @@ StructuredBuffer<FrameMeta> g_prevFrameMeta    : register(t7);
 
 RWStructuredBuffer<uint>    g_scdAccum         : register(u0);
 
+groupshared uint s_grpHist[768];
 groupshared uint s_grpCensusSum;
 groupshared uint s_grpTexCensusSum;
 groupshared uint s_grpTexCount;
@@ -172,6 +173,11 @@ groupshared uint s_grpL0DiffSum;
 
 [numthreads(16, 16, 1)]
 void CS_ScdAccumulate(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupIndex) {
+    // Zero 768-bin LDS histogram (3 iterations across 256 threads, eliminates 6 global atomics/thread!).
+    [unroll]
+    for (uint zi = 0u; zi < 3u; ++zi) {
+        s_grpHist[gidx + zi * 256u] = 0u;
+    }
     if (gidx == 0u) {
         s_grpCensusSum    = 0u;
         s_grpTexCensusSum = 0u;
@@ -197,17 +203,17 @@ void CS_ScdAccumulate(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupInde
 
         uint yBinC = min(15u, uint(cCurr.x * 16.0f));
         uint yBinP = min(15u, uint(cPrev.x * 16.0f));
-        InterlockedAdd(g_scdAccum[0u   + tile * 16u + yBinC], 1u);
-        InterlockedAdd(g_scdAccum[256u + tile * 16u + yBinP], 1u);
+        InterlockedAdd(s_grpHist[0u   + tile * 16u + yBinC], 1u);
+        InterlockedAdd(s_grpHist[256u + tile * 16u + yBinP], 1u);
 
         uint coBinC = min(3u, uint(cCurr.y * 4.0f));
         uint cgBinC = min(3u, uint(cCurr.z * 4.0f));
         uint coBinP = min(3u, uint(cPrev.y * 4.0f));
         uint cgBinP = min(3u, uint(cPrev.z * 4.0f));
-        InterlockedAdd(g_scdAccum[512u + tile * 8u + coBinC],      1u);
-        InterlockedAdd(g_scdAccum[512u + tile * 8u + 4u + cgBinC], 1u);
-        InterlockedAdd(g_scdAccum[640u + tile * 8u + coBinP],      1u);
-        InterlockedAdd(g_scdAccum[640u + tile * 8u + 4u + cgBinP], 1u);
+        InterlockedAdd(s_grpHist[512u + tile * 8u + coBinC],      1u);
+        InterlockedAdd(s_grpHist[512u + tile * 8u + 4u + cgBinC], 1u);
+        InterlockedAdd(s_grpHist[640u + tile * 8u + coBinP],      1u);
+        InterlockedAdd(s_grpHist[640u + tile * 8u + 4u + cgBinP], 1u);
 
         uint ham = countbits(cenC ^ cenP);
         InterlockedAdd(s_grpCensusSum, ham);
@@ -263,6 +269,16 @@ void CS_ScdAccumulate(uint3 dtid : SV_DispatchThreadID, uint gidx : SV_GroupInde
     }
 
     GroupMemoryBarrierWithGroupSync();
+
+    // Flush non-zero LDS histogram bins to global accumulator once per threadgroup.
+    [unroll]
+    for (uint fi = 0u; fi < 3u; ++fi) {
+        uint bin = gidx + fi * 256u;
+        uint cnt = s_grpHist[bin];
+        if (cnt != 0u) {
+            InterlockedAdd(g_scdAccum[bin], cnt);
+        }
+    }
 
     if (gidx == 0u) {
         InterlockedAdd(g_scdAccum[768u], s_grpCensusSum);

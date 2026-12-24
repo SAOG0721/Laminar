@@ -163,14 +163,15 @@ void ConsiderCandidate(float2 cand, float cost, inout float2 bestV, inout float 
 // Pass B1: CS_CpmCoarseSeed
 // Coarsest-level CDDC star search + (0,0) + temporal warm-start + anti-alias distance prior.
 // ----------------------------------------------------------------------------
-static const int2 kCpmStarOffsets[28] = {
+static const int2 kCpmStarOffsets[32] = {
     int2(-1, -1), int2( 0, -1), int2( 1, -1), int2(-1,  0),
     int2( 1,  0), int2(-1,  1), int2( 0,  1), int2( 1,  1),
     int2( 0, -2), int2( 2, -2), int2( 2,  0), int2( 2,  2),
     int2( 0,  2), int2(-2,  2), int2(-2,  0), int2(-2, -2),
     int2( 0, -4), int2( 4, -4), int2( 4,  0), int2( 4,  4),
     int2( 0,  4), int2(-4,  4), int2(-4,  0), int2(-4, -4),
-    int2( 0, -6), int2( 6,  0), int2( 0,  6), int2(-6,  0)
+    int2( 0, -6), int2( 6,  0), int2( 0,  6), int2(-6,  0),
+    int2(-6, -6), int2( 6, -6), int2(-6,  6), int2( 6,  6)
 };
 
 [numthreads(8, 8, 1)]
@@ -199,7 +200,8 @@ void CS_CpmCoarseSeed(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uin
         : 0.0f;
     float  panActive     = smoothstep(0.75f, 1.75f, prevGlobalSpd);
     float2 bestV         = float2(0.0f, 0.0f);
-    float  bestC         = EvalCoarseSeedCostLds(p, lx, ly, bestV) - (g_zeroBias + 0.35f * effFlick) * (1.0f - panActive);
+    float  zeroRawCost   = EvalCoarseSeedCostLds(p, lx, ly, bestV);
+    float  bestC         = zeroRawCost - (g_zeroBias + 0.35f * effFlick) * (1.0f - panActive);
     float  secondC       = 1.0f;
 
     // Temporal warm-start (fractional preserved).
@@ -221,11 +223,17 @@ void CS_CpmCoarseSeed(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uin
         ConsiderCandidate(cand, cc, bestV, bestC, secondC);
     }
 
-    // CDDC star search around (0,0) with anti-alias distance prior (rejects far periodic cel ties).
+    // CDDC star search around (0,0) with static/texture-adaptive anti-alias distance prior:
+    // preserves flat HUD & S2 checkerboard static lock while letting fast low-contrast motion flow!
+    float cEdge     = s_cpmCol[ly][lx].w;
+    float texMask   = smoothstep(0.015f, 0.050f, cEdge);
+    float priorGain = (zeroRawCost < 0.040f || effFlick > 0.006f)
+        ? (0.009f + 0.35f * effFlick)
+        : lerp(0.0015f, 0.009f + 0.35f * effFlick, texMask * (1.0f - 0.80f * panActive));
     [loop]
-    for (uint k = 0u; k < 28u; ++k) {
+    for (uint k = 0u; k < 32u; ++k) {
         float2 cand = float2(kCpmStarOffsets[k]);
-        float distPrior = 0.014f * log2(1.0f + length(cand));
+        float distPrior = priorGain * log2(1.0f + length(cand));
         float cc = EvalCoarseSeedCostLds(p, lx, ly, cand) + distPrior;
         ConsiderCandidate(cand, cc, bestV, bestC, secondC);
     }
@@ -240,7 +248,7 @@ void CS_CpmCoarseSeed(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uin
     [loop]
     for (int r1 = 0; r1 < 8; ++r1) {
         float2 cand = baseV + kCoarseOff1[r1];
-        float distPrior = 0.012f * log2(1.0f + length(cand));
+        float distPrior = priorGain * log2(1.0f + length(cand));
         float cc = EvalCoarseSeedCostLds(p, lx, ly, cand) + distPrior;
         ConsiderCandidate(cand, cc, bestV, bestC, secondC);
     }
@@ -253,13 +261,13 @@ void CS_CpmCoarseSeed(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uin
     [loop]
     for (int r2 = 0; r2 < 8; ++r2) {
         float2 cand = baseV + kCoarseOff2[r2];
-        float distPrior = 0.010f * log2(1.0f + length(cand));
+        float distPrior = 0.85f * priorGain * log2(1.0f + length(cand));
         float cc = EvalCoarseSeedCostLds(p, lx, ly, cand) + distPrior;
         ConsiderCandidate(cand, cc, bestV, bestC, secondC);
     }
 
     g_outFlow[uPos] = SanitizeFlow(bestV);
-    g_outCost[uPos] = float2(max(bestC, 0.0f), max(secondC, max(bestC, 0.0f)));
+    g_outCost[uPos] = float2(bestC, max(secondC, bestC));
 }
 
 // ----------------------------------------------------------------------------
@@ -310,101 +318,113 @@ void CS_CpmJfaPropagate(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
     }
     float texMask = smoothstep(0.018f, 0.055f, localMaxEdge);
 
-    // 1. Always anchor explicit (0,0) candidate with texture-gated static bias
-    //    (relaxed under active camera pan so low-contrast panning backgrounds flow cleanly!).
+    // 1. Anchor explicit (0,0) on initFromParent; on subsequent JFA passes reuse the exact cached
+    //    (bestC, secondC) from g_inCost directly (eliminates 2 full 13-tap split-window evals per JFA pass!).
     float  effFlick       = EffectiveFlickerFloor(meta.flickerFloor);
     float  prevGlobalSpd  = (g_frameMeta[1].sceneCutFlag == 0u)
         ? length(SanitizeFlow(float2(g_frameMeta[1].globalMvX, g_frameMeta[1].globalMvY)))
         : 0.0f;
     float  panActive      = smoothstep(0.75f, 1.75f, prevGlobalSpd);
     float  panRelaxMul    = 1.0f - panActive;
-    float  dispPriorScale = (0.0018f + 0.42f * effFlick) * texMask * panRelaxMul;
+    float  dispPriorScale = (0.0008f + 0.42f * effFlick) * texMask * panRelaxMul;
     float  zeroBias       = (g_zeroBias + 0.65f * effFlick) * texMask * panRelaxMul;
     float2 bestV          = float2(0.0f, 0.0f);
-    float  rawZeroC       = EvalSplitWindowCostLds(p, lx, ly, bestV);
-    float  bestC          = rawZeroC - zeroBias;
+    float  bestC          = 1e30f;
     float  secondC        = 1.0f;
 
     if (initFromParent) {
-        // Test 2x2 coarse parent neighbors scaled continuously (preserving sub-pixel accuracy!).
+        float rawZeroC = EvalSplitWindowCostLds(p, lx, ly, bestV);
+        bestC          = rawZeroC - zeroBias;
+
+        // Test 2x2 coarse parent neighbors scaled continuously (de-unrolled + deduplicated!).
         float2 pc   = (float2(p) + 0.5f) * g_invDims * float2(g_parentDims) - 0.5f;
         int2   c0   = int2(floor(pc));
         int2   maxP = int2(g_parentDims) - int2(1, 1);
-        [unroll]
+        float2 p0V  = float2(1e9f, 1e9f);
+        float2 p1V  = float2(1e9f, 1e9f);
+        [loop]
         for (int oy = 0; oy <= 1; ++oy) {
-            [unroll]
+            [loop]
             for (int ox = 0; ox <= 1; ++ox) {
                 int2 cp = clamp(c0 + int2(ox, oy), int2(0, 0), maxP);
                 float2 pv = SanitizeFlow(g_inFlow.Load(int3(cp, 0))) * g_parentScale;
-                float pcCost = EvalSplitWindowCostLds(p, lx, ly, pv) + dispPriorScale * log2(1.0f + length(pv));
-                if (texMask < 0.15f && ox == 0 && oy == 0 && pcCost <= rawZeroC + 0.002f) {
-                    bestV = pv;
-                    bestC = pcCost;
+                bool isFirst = (ox == 0 && oy == 0);
+                if (!isFirst && (dot(pv, pv) < 1e-6f || dot(pv - p0V, pv - p0V) < 1e-4f || dot(pv - p1V, pv - p1V) < 1e-4f)) {
+                    continue;
+                }
+                float pcCost = (dot(pv, pv) < 1e-6f)
+                    ? rawZeroC
+                    : (EvalSplitWindowCostLds(p, lx, ly, pv) + dispPriorScale * log2(1.0f + length(pv)));
+                if (isFirst) {
+                    p0V = pv;
+                    if (texMask < 0.15f && pcCost <= rawZeroC + 0.002f) {
+                        bestV = pv;
+                        bestC = pcCost;
+                    } else {
+                        ConsiderCandidate(pv, pcCost, bestV, bestC, secondC);
+                    }
                 } else {
+                    if (p1V.x > 1e8f) p1V = pv;
                     ConsiderCandidate(pv, pcCost, bestV, bestC, secondC);
                 }
             }
         }
 
-        // Temporal warm-start (skipped on cut+1 via g_frameMeta[1].sceneCutFlag).
+        // Temporal warm-start (skipped on cut+1 via g_frameMeta[1].sceneCutFlag, single loop cuts 1 inline copy).
         if (useTemporal && g_frameMeta[1].sceneCutFlag == 0u) {
-            float2 tv0 = SanitizeFlow(g_temporalFlow.Load(int3(p, 0)));
-            ConsiderCandidate(tv0, EvalSplitWindowCostLds(p, lx, ly, tv0) + dispPriorScale * log2(1.0f + length(tv0)), bestV, bestC, secondC);
-
-            int2 warpP = clamp(p + int2(round(bestV)), int2(0, 0), maxC);
-            float2 tv1 = SanitizeFlow(g_temporalFlow.Load(int3(warpP, 0)));
-            ConsiderCandidate(tv1, EvalSplitWindowCostLds(p, lx, ly, tv1) + dispPriorScale * log2(1.0f + length(tv1)), bestV, bestC, secondC);
+            float2 prevTv = float2(1e9f, 1e9f);
+            [loop]
+            for (uint ti = 0u; ti < 2u; ++ti) {
+                int2 tp = (ti == 0u) ? p : clamp(p + int2(round(bestV)), int2(0, 0), maxC);
+                float2 tv = SanitizeFlow(g_temporalFlow.Load(int3(tp, 0)));
+                if (dot(tv, tv) > 1e-6f && dot(tv - bestV, tv - bestV) > 1e-4f && dot(tv - prevTv, tv - prevTv) > 1e-4f) {
+                    ConsiderCandidate(tv, EvalSplitWindowCostLds(p, lx, ly, tv) + dispPriorScale * log2(1.0f + length(tv)), bestV, bestC, secondC);
+                    prevTv = tv;
+                }
+            }
         }
 
-        // Independent wide CDDC seed for thin fast-moving bars missed at L4,
-        // strictly gated on textured/edge pixels (texMask > 0.25) so flat cel interiors
-        // never jump to +/-48px periodic false matches, and regularized on high-flicker scenes!
-        if (thinSeed && texMask > 0.25f) {
-            float flickPen = 1.45f * effFlick;
-            [loop]
-            for (uint k = 0u; k < 16u; ++k) {
-                float2 cand = float2(kThinCddcOffsets[k]);
-                float jumpPen = 0.055f + 0.011f * length(cand) + flickPen;
-                float cc = EvalSplitWindowCostLds(p, lx, ly, cand) + jumpPen;
-                ConsiderCandidate(cand, cc, bestV, bestC, secondC);
+        // Independent wide CDDC seed for thin fast-moving bars missed at L4.
+        // Thin bars missed at L4 have clear color residual at bestV (> 0.032) on both Fwd & Bwd,
+        // preserving S3 thin-occluder recall while skipping 16 evals on tracked textured backgrounds!
+        float flickPen = 1.45f * effFlick;
+        if (thinSeed && texMask > 0.25f && bestC > 0.075f + flickPen) {
+            float3 bestWarpCol = g_targCol.SampleLevel(g_linearClamp, PixelToUv(float2(p) + bestV, g_invDims), 0.0f).rgb;
+            if (ColorDiffYCoCg(s_cpmCol[ly][lx].rgb, bestWarpCol) > 0.032f) {
+                [loop]
+                for (uint k = 0u; k < 16u; ++k) {
+                    float2 cand = float2(kThinCddcOffsets[k]);
+                    float jumpPen = 0.055f + 0.011f * length(cand) + flickPen;
+                    if (jumpPen >= bestC) continue;
+                    float cc = EvalSplitWindowCostLds(p, lx, ly, cand) + jumpPen;
+                    ConsiderCandidate(cand, cc, bestV, bestC, secondC);
+                }
             }
         }
     } else {
-        float2 curV = SanitizeFlow(g_inFlow.Load(int3(p, 0)));
+        bestV = SanitizeFlow(g_inFlow.Load(int3(p, 0)));
         float2 curCostPair = g_inCost.Load(int3(p, 0));
-        secondC = max(curCostPair.y, 0.05f);
-        float curC = EvalSplitWindowCostLds(p, lx, ly, curV) + dispPriorScale * log2(1.0f + length(curV));
-        if (texMask < 0.15f && curC <= rawZeroC + 0.002f) {
-            bestV = curV;
-            bestC = curC;
-        } else {
-            ConsiderCandidate(curV, curC, bestV, bestC, secondC);
-        }
+        // Top level JFA (after CoarseSeed's symmetric 3x3) re-evaluates split-window cost once;
+        // all L3/L2/L1 JFA passes reuse exact cached split-window cost directly!
+        bestC = ((g_passFlags & 32u) != 0u)
+            ? (EvalSplitWindowCostLds(p, lx, ly, bestV) + dispPriorScale * log2(1.0f + length(bestV)))
+            : curCostPair.x;
+        secondC = max(curCostPair.y, max(bestC, 0.05f));
     }
 
-    // 2. Deterministic Jump-Flood spatial neighbor propagation with displacement tie-breaker prior.
+    // 2. Deterministic Jump-Flood spatial neighbor propagation ([loop] eliminates 4x code bloat!).
     if (g_jfaStep > 0u) {
         int s = int(g_jfaStep);
-        int2 nOff[4];
-        if (!diagJfa) {
-            nOff[0] = int2(-s,  0);
-            nOff[1] = int2( s,  0);
-            nOff[2] = int2( 0, -s);
-            nOff[3] = int2( 0,  s);
-        } else {
-            nOff[0] = int2(-s, -s);
-            nOff[1] = int2( s, -s);
-            nOff[2] = int2(-s,  s);
-            nOff[3] = int2( s,  s);
-        }
+        static const int2 kJfaOrtho[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+        static const int2 kJfaDiag[4]  = { int2(-1, -1), int2(1, -1), int2(-1, 1), int2(1, 1) };
 
         float3 centerRgb = s_cpmCol[ly][lx].rgb;
-        [unroll]
+        [loop]
         for (int n = 0; n < 4; ++n) {
-            int2 np = clamp(p + nOff[n], int2(0, 0), maxC);
+            int2 dOff = diagJfa ? (kJfaDiag[n] * s) : (kJfaOrtho[n] * s);
+            int2 np   = clamp(p + dOff, int2(0, 0), maxC);
             float2 nv = SanitizeFlow(g_inFlow.Load(int3(np, 0)));
             if (dot(nv - bestV, nv - bestV) > 0.0625f) {
-                // On flat cel interiors (texMask < 0.20), block cross-outline JFA leaps from unrelated regions!
                 float celOutlinePen = 0.0f;
                 if (texMask < 0.20f) {
                     float colDiffN = ColorDiffYCoCg(centerRgb, g_tmplCol.Load(int3(np, 0)).rgb);
@@ -418,7 +438,7 @@ void CS_CpmJfaPropagate(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
         }
     }
 
-    // 3. Deterministic local CDDC refinement (+/-0.25, +/-0.5, +/-1, +/-2) around current best.
+    // 3. Deterministic local CDDC refinement (+/-0.25, +/-0.5, +/-1) ([loop] cuts 12x icache bloat!).
     if (localRefine) {
         float2 centerV = bestV;
         static const float2 kLocOff[12] = {
@@ -426,7 +446,7 @@ void CS_CpmJfaPropagate(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
             float2(-0.5f,  0.0f), float2( 0.5f,  0.0f), float2( 0.0f, -0.5f),  float2( 0.0f,  0.5f),
             float2(-1.0f,  0.0f), float2( 1.0f,  0.0f), float2( 0.0f, -1.0f),  float2( 0.0f,  1.0f)
         };
-        [unroll]
+        [loop]
         for (int r = 0; r < 12; ++r) {
             float2 cand = centerV + kLocOff[r];
             float cc = EvalSplitWindowCostLds(p, lx, ly, cand) + dispPriorScale * log2(1.0f + length(cand));
@@ -435,7 +455,7 @@ void CS_CpmJfaPropagate(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
     }
 
     g_outFlow[uPos] = SanitizeFlow(bestV);
-    g_outCost[uPos] = float2(max(bestC, 0.0f), max(secondC, max(bestC, 0.0f)));
+    g_outCost[uPos] = float2(bestC, max(secondC, bestC));
 }
 
 // ----------------------------------------------------------------------------
@@ -513,7 +533,7 @@ void CS_CpmConsistencyFill(uint3 dtid : SV_DispatchThreadID) {
     // 3. Uniqueness margin from PatchMatch best vs second-best distinct candidate.
     float2 costPair   = g_inCost.Load(int3(p, 0));
     float  costMargin = max(0.0f, costPair.y - costPair.x);
-    float  uniqueness = saturate(costMargin / (costPair.x + 0.055f));
+    float  uniqueness = saturate(costMargin / (max(costPair.x, 0.0f) + 0.055f));
 
     // 4. Structure tensor aperture reliability.
     float jxx = 0.0f, jyy = 0.0f, jxy = 0.0f;
@@ -570,10 +590,9 @@ void CS_CpmConsistencyFill(uint3 dtid : SV_DispatchThreadID) {
                 }
                 if (qValid) {
                     float3 qCol   = g_currColC.Load(int3(q, 0)).rgb;
-                    float  colSim = exp(-ColorDiffYCoCg(cCurr.rgb, qCol) * 8.0f);
-                    float  bgBias = 1.0f / (1.0f + 0.36f * length(qv));
+                    float  colSim = exp(-ColorDiffYCoCg(cCurr.rgb, qCol) * 10.0f);
                     float  distW  = 1.0f / (1.0f + 0.08f * float(r));
-                    float  score  = colSim * bgBias * distW;
+                    float  score  = colSim * distW;
                     if (score > bestScore) {
                         bestScore = score;
                         bestFill  = qv;
@@ -608,8 +627,8 @@ float2 ComputeEdgeAwareMedian(int2 p, Texture2D<float2> flowTex, Texture2D<float
             int2 q  = clamp(p + int2(dx, dy), int2(0, 0), maxC);
             vArr[idx] = SanitizeFlow(flowTex.Load(int3(q, 0)));
             float3 cq = colTex.Load(int3(q, 0)).rgb;
-            float w = exp(-ColorDiffYCoCg(c0, cq) * 14.0f);
-            wArr[idx] = (dx == 0 && dy == 0) ? (w * 1.35f) : w;
+            float w = exp(-ColorDiffYCoCg(c0, cq) * 10.0f);
+            wArr[idx] = (dx == 0 && dy == 0) ? (w * 0.85f) : w;
         }
     }
 
@@ -696,8 +715,8 @@ void CS_CpmMedianParabolic(uint3 dtid : SV_DispatchThreadID) {
             : 0.0f;
         float panActive  = smoothstep(0.75f, 1.75f, prevGlobalSpd);
         float cOrigin    = sqrt(max(EvalPhotometricSqPatch3x3(p, float2(0.0f, 0.0f)), 0.0f));
-        if (panActive > 0.5f) {
-            if (cOrigin + 0.003f < bestE && bestE > 1.15f * cOrigin) {
+        if ((panActive > 0.5f || length(bestV) > 0.75f) && effFlick <= 0.008f) {
+            if (cOrigin < 0.045f && cOrigin + 0.003f < bestE && bestE > 1.15f * cOrigin) {
                 bestV = float2(0.0f, 0.0f);
             }
         } else {

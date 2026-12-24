@@ -102,7 +102,9 @@ void CS_RefineInverseLK(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
             [loop]
             for (int ox = 0; ox <= 1; ++ox) {
                 int2 sp = clamp(base + int2(ox, oy), int2(0, 0), maxS);
+                if (sp.x == cNear.x && sp.y == cNear.y) continue;
                 float2 cand = SanitizeFlow(g_inFlow.Load(int3(sp, 0))) * g_srcToDstScale;
+                if (dot(cand - initV, cand - initV) < 1e-4f) continue;
                 float ce = EvalQuickColorCost3x3Lds(p, lx, ly, cand);
                 // Require clear improvement over nearest parent to prevent L1 boundary speckle.
                 if (ce + 0.006f < bestE) {
@@ -113,7 +115,15 @@ void CS_RefineInverseLK(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
         }
     }
 
-    // Step 2: Color-weighted zero-mean 5x5 Hessian & weighted gradient sums from LDS.
+    // Step 2: Color-weighted zero-mean 13-tap Symmetric 5x5 Star Hessian & weighted gradient sums from LDS.
+    // Preserves +/-2 support while cutting 25 -> 13 taps (-48%) & single combined exp() (-50% SFU, no spat table)!
+    static const int2 kLkStar13[13] = {
+        int2( 0,  0),
+        int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+        int2(-1, -1), int2( 1, -1), int2(-1,  1), int2( 1,  1),
+        int2(-2,  0), int2( 2,  0), int2( 0, -2), int2( 0,  2)
+    };
+
     float3 centerYcc  = s_lkCol[ly][lx];
     float  wSum       = 0.0f;
     float  hxx        = 0.0f, hyy = 0.0f, hxy = 0.0f;
@@ -125,35 +135,28 @@ void CS_RefineInverseLK(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
     float oscD2Sum = 0.0f;
 
     [loop]
-    for (int dy = -2; dy <= 2; ++dy) {
-        [loop]
-        for (int dx = -2; dx <= 2; ++dx) {
-            int tx = lx + dx;
-            int ty = ly + dy;
-            float3 c = s_lkCol[ty][tx];
-            float  w = exp(-ColorDiffYCoCg(c, centerYcc) * 8.5f) * exp(-0.20f * float(dx * dx + dy * dy));
-            wSum += w;
+    for (int k = 0; k < 13; ++k) {
+        int2 off = kLkStar13[k];
+        int  tx  = lx + off.x;
+        int  ty  = ly + off.y;
+        float3 c = s_lkCol[ty][tx];
+        float  w = exp(-(ColorDiffYCoCg(c, centerYcc) * 8.5f + 0.20f * float(off.x * off.x + off.y * off.y)));
+        wSum += w;
 
-            float3 gx = 0.5f * (s_lkCol[ty][tx + 1] - s_lkCol[ty][tx - 1]);
-            float3 gy = 0.5f * (s_lkCol[ty + 1][tx] - s_lkCol[ty - 1][tx]);
+        float3 gx = 0.5f * (s_lkCol[ty][tx + 1] - s_lkCol[ty][tx - 1]);
+        float3 gy = 0.5f * (s_lkCol[ty + 1][tx] - s_lkCol[ty - 1][tx]);
 
-            hxx += w * (gx.x * gx.x + 0.65f * (gx.y * gx.y + gx.z * gx.z));
-            hyy += w * (gy.x * gy.x + 0.65f * (gy.y * gy.y + gy.z * gy.z));
-            hxy += w * (gx.x * gy.x + 0.65f * (gx.y * gy.y + gx.z * gy.z));
+        hxx += w * (gx.x * gx.x + 0.65f * (gx.y * gx.y + gx.z * gx.z));
+        hyy += w * (gy.x * gy.x + 0.65f * (gy.y * gy.y + gy.z * gy.z));
+        hxy += w * (gx.x * gy.x + 0.65f * (gx.y * gy.y + gx.z * gy.z));
 
-            sumWGradY  += w * float2(gx.x, gy.x);
-            sumWGradCo += w * float2(gx.y, gy.y);
-            sumWGradCg += w * float2(gx.z, gy.z);
+        sumWGradY  += w * float2(gx.x, gy.x);
+        sumWGradCo += w * float2(gx.y, gy.y);
+        sumWGradCg += w * float2(gx.z, gy.z);
 
-            if (abs(dx) <= 1 && abs(dy) <= 1) {
-                int2 q = clamp(p + int2(dx, dy), int2(0, 0), maxC);
-                float3 p1 = g_prevCol.Load(int3(q, 0)).rgb;
-                oscD1Sum += ColorDiffYCoCg(c, p1);
-                if (prev2Valid) {
-                    float3 p2 = g_prev2Col.Load(int3(q, 0)).rgb;
-                    oscD2Sum += ColorDiffYCoCg(c, p2);
-                }
-            }
+        if (k < 9 && prev2Valid) {
+            int2 q = clamp(p + off, int2(0, 0), maxC);
+            oscD2Sum += ColorDiffYCoCg(c, g_prev2Col.Load(int3(q, 0)).rgb);
         }
     }
 
@@ -180,24 +183,23 @@ void CS_RefineInverseLK(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
             float2 rawB  = float2(0.0f, 0.0f);
 
             [loop]
-            for (int dy = -2; dy <= 2; ++dy) {
-                [loop]
-                for (int dx = -2; dx <= 2; ++dx) {
-                    int tx = lx + dx;
-                    int ty = ly + dy;
-                    float3 c  = s_lkCol[ty][tx];
-                    float  w  = exp(-ColorDiffYCoCg(c, centerYcc) * 8.5f) * exp(-0.20f * float(dx * dx + dy * dy));
-                    float3 gx = 0.5f * (s_lkCol[ty][tx + 1] - s_lkCol[ty][tx - 1]);
-                    float3 gy = 0.5f * (s_lkCol[ty + 1][tx] - s_lkCol[ty - 1][tx]);
+            for (int k = 0; k < 13; ++k) {
+                int2 off = kLkStar13[k];
+                int  tx  = lx + off.x;
+                int  ty  = ly + off.y;
+                float3 c = s_lkCol[ty][tx];
+                float  w = exp(-(ColorDiffYCoCg(c, centerYcc) * 8.5f + 0.20f * float(off.x * off.x + off.y * off.y)));
+                if (w < 0.02f) continue;
+                float3 gx = 0.5f * (s_lkCol[ty][tx + 1] - s_lkCol[ty][tx - 1]);
+                float3 gy = 0.5f * (s_lkCol[ty + 1][tx] - s_lkCol[ty - 1][tx]);
 
-                    float2 uv = PixelToUv(float2(p + int2(dx, dy)) + v, g_invDims);
-                    float3 s  = g_prevCol.SampleLevel(g_linearClamp, uv, 0.0f).rgb;
-                    float3 r  = c - s;
+                float2 uv = PixelToUv(float2(p + off) + v, g_invDims);
+                float3 s  = g_prevCol.SampleLevel(g_linearClamp, uv, 0.0f).rgb;
+                float3 r  = c - s;
 
-                    sumWR  += w * r;
-                    rawB.x += w * (gx.x * r.x + 0.65f * (gx.y * r.y + gx.z * r.z));
-                    rawB.y += w * (gy.x * r.x + 0.65f * (gy.y * r.y + gy.z * r.z));
-                }
+                sumWR  += w * r;
+                rawB.x += w * (gx.x * r.x + 0.65f * (gx.y * r.y + gx.z * r.z));
+                rawB.y += w * (gy.x * r.x + 0.65f * (gy.y * r.y + gy.z * r.z));
             }
 
             float3 meanR = sumWR * invWSum;
@@ -218,33 +220,54 @@ void CS_RefineInverseLK(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
         }
     }
 
-    // Step 3: Strict validation with OOB penalty + 3x3 photometric check against incoming CPM vector.
-    float errZero = 0.0f;
-    float errInit = 0.0f;
-    float errRef  = 0.0f;
+    // Step 3: Fused 13-tap star + inner 3x3 validation + oscD1 reuse (0 redundant prevCol loads!).
+    bool  initIsZero = (dot(initV, initV) < 1e-6f);
+    bool  refEqInit  = (dot(v - initV, v - initV) < 1e-6f);
+    float errZero  = 0.0f;
+    float errInit  = 0.0f;
+    float errRef   = 0.0f;
+    float err3Init = 0.0f;
+    float err3Ref  = 0.0f;
+    float w3Sum    = 0.0f;
     [loop]
-    for (int dy2 = -2; dy2 <= 2; ++dy2) {
-        [loop]
-        for (int dx2 = -2; dx2 <= 2; ++dx2) {
-            float3 c  = s_lkCol[ly + dy2][lx + dx2];
-            float  w  = exp(-ColorDiffYCoCg(c, centerYcc) * 8.5f) * exp(-0.20f * float(dx2 * dx2 + dy2 * dy2));
-            float3 sZ = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(float2(p + int2(dx2, dy2)),         g_invDims), 0.0f).rgb;
-            float3 sI = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(float2(p + int2(dx2, dy2)) + initV, g_invDims), 0.0f).rgb;
-            float3 sR = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(float2(p + int2(dx2, dy2)) + v,     g_invDims), 0.0f).rgb;
-            errZero += w * ColorDiffYCoCg(c, sZ);
-            errInit += w * ColorDiffYCoCg(c, sI);
-            errRef  += w * ColorDiffYCoCg(c, sR);
+    for (int k2 = 0; k2 < 13; ++k2) {
+        int2   off = kLkStar13[k2];
+        int2   q   = clamp(p + off, int2(0, 0), maxC);
+        float3 c   = s_lkCol[ly + off.y][lx + off.x];
+        float  cd  = ColorDiffYCoCg(c, centerYcc);
+        float  w   = exp(-(cd * 8.5f + 0.20f * float(off.x * off.x + off.y * off.y)));
+
+        float3 sZ = g_prevCol.Load(int3(q, 0)).rgb;
+        float  dZ = ColorDiffYCoCg(c, sZ);
+        float  dI = dZ;
+        if (!initIsZero) {
+            float3 sI = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(float2(p + off) + initV, g_invDims), 0.0f).rgb;
+            dI = ColorDiffYCoCg(c, sI);
+        }
+        float  dR = dI;
+        if (!refEqInit) {
+            float3 sR = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(float2(p + off) + v, g_invDims), 0.0f).rgb;
+            dR = ColorDiffYCoCg(c, sR);
+        }
+        errZero += w * dZ;
+        errInit += w * dI;
+        errRef  += w * dR;
+
+        if (k2 < 9) {
+            oscD1Sum += dZ;
+            err3Init += w * dI;
+            err3Ref  += w * dR;
+            w3Sum    += w;
         }
     }
     float oobInit = IsInsideBounds(float2(p) + initV, float2(g_dims)) ? 0.0f : 0.25f;
     float oobRef  = IsInsideBounds(float2(p) + v,     float2(g_dims)) ? 0.0f : 0.25f;
-    errZero = errZero * invWSum;
-    errInit = errInit * invWSum + oobInit;
-    errRef  = errRef  * invWSum + oobRef;
-
-    // Also guard local 3x3 cost so LK never degrades tight local alignment on edges/background.
-    float err3Init = EvalQuickColorCost3x3Lds(p, lx, ly, initV);
-    float err3Ref  = EvalQuickColorCost3x3Lds(p, lx, ly, v);
+    errZero  = errZero * invWSum;
+    errInit  = errInit * invWSum + oobInit;
+    errRef   = errRef  * invWSum + oobRef;
+    float invW3 = 1.0f / max(w3Sum, 1e-5f);
+    err3Init = err3Init * invW3 + oobInit;
+    err3Ref  = err3Ref  * invW3 + oobRef;
 
     float2 finalV = initV;
     float  finalE = errInit;
@@ -271,11 +294,12 @@ void CS_RefineInverseLK(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
         : 0.0f;
     float panActive     = smoothstep(0.75f, 1.75f, prevGlobalSpd);
     float maxJitterLen  = (g_upsampleInput != 0u) ? 1.35f : 0.90f;
-    if (flickerLocal > 0.52f && length(finalV) < maxJitterLen && panActive < 0.5f) {
+    float finalVLen     = length(finalV);
+    if (flickerLocal > 0.52f && finalVLen < maxJitterLen && panActive < 0.5f) {
         finalV = float2(0.0f, 0.0f);
     } else if (!isMonotonic && texMask > 0.20f) {
-        if (panActive > 0.5f) {
-            if (errZero + 0.0035f < finalE && finalE > errZero * 1.18f) {
+        if ((panActive > 0.5f || finalVLen > 0.75f) && effFlick <= 0.008f) {
+            if (errZero < 0.045f && errZero + 0.0035f < finalE && finalE > errZero * 1.18f) {
                 finalV = float2(0.0f, 0.0f);
             }
         } else {
@@ -283,7 +307,7 @@ void CS_RefineInverseLK(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, u
             float relGate    = (effFlick > 0.008f) ? 0.32f : 0.84f;
             if (errZero <= finalE + zeroMargin && finalE > relGate * errZero) {
                 finalV = float2(0.0f, 0.0f);
-            } else if (g_upsampleInput != 0u && length(initV) < 0.12f && length(finalV) < 0.45f && finalE > 0.56f * errZero) {
+            } else if (g_upsampleInput != 0u && length(initV) < 0.12f && finalVLen < 0.45f && finalE > 0.56f * errZero) {
                 // Suppress L1 first-frame sharpening-pulse drift when L2 was already static!
                 finalV = float2(0.0f, 0.0f);
             }

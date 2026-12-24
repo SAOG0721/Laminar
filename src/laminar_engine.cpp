@@ -625,7 +625,8 @@ struct Engine::Impl {
                 cb.numIters       = backward ? baseIters : std::max(2u, baseIters - 1u);
                 cb.sameLevelInit  = 0u;
                 cb.useTemporal    = (backward && hasTemporalFlow) ? 1u : 0u;
-                cb.enableThinSeed = (uL == 2u || uL == 3u) ? 1u : 0u;
+                // Keep thinSeed on both Bwd & Fwd at L2 (plus Bwd L3) so FB consistency never disoccludes thin bars!
+                cb.enableThinSeed = (uL == 2u || (backward && uL == 3u)) ? 1u : 0u;
                 cb.levelIndex     = uL;
                 cb.zeroBias       = zeroBias;
                 cb.hasPrev2       = (backward && hasPrev2) ? 1u : 0u;
@@ -735,8 +736,8 @@ struct Engine::Impl {
             UpdateCB(cb);
 
             DispatchCS(shaders.disRefine.Get(), DivUp(levelW[1], 8u), DivUp(levelH[1], 8u),
-                       {featColor[curC1][1].srv.Get(), featCensus[curCen][1].srv.Get(),
-                        featColor[prevC1][1].srv.Get(), featCensus[prevCen][1].srv.Get(),
+                       {featColor[curC1][1].srv.Get(), nullptr,
+                        featColor[prevC1][1].srv.Get(), nullptr,
                         flowPong[2].srv.Get(), temporalFlow[1].srv.Get(),
                         frameMetaSrv.Get(), featColor[prev2C1][1].srv.Get()},
                        {flowPing[1].uav.Get()},
@@ -813,7 +814,8 @@ struct Engine::Impl {
                 cb.invDims[0] = 1.0f / float(levelW[topL]);
                 cb.invDims[1] = 1.0f / float(levelH[topL]);
                 cb.jfaStep    = 1u;
-                cb.passFlags  = 16u;
+                // bit5 (32u): re-eval split-window cost once after CoarseSeed's symmetric 3x3
+                cb.passFlags  = (backward ? 16u : 0u) | 32u;
                 cb.zeroBias   = zeroBias;
                 UpdateCB(cb);
 
@@ -881,7 +883,7 @@ struct Engine::Impl {
                     cb.invDims[0] = 1.0f / float(levelW[uL]);
                     cb.invDims[1] = 1.0f / float(levelH[uL]);
                     cb.jfaStep    = steps[sIdx];
-                    cb.passFlags  = ((sIdx & 1u) ? 8u : 0u) | (isLast ? 16u : 0u);
+                    cb.passFlags  = ((sIdx & 1u) ? 8u : 0u) | ((backward && isLast) ? 16u : 0u);
                     cb.zeroBias   = zeroBias;
                     UpdateCB(cb);
 
@@ -920,6 +922,8 @@ struct Engine::Impl {
                 cb.parentScale[0] = float(levelW[2]) / float(levelW[3]);
                 cb.parentScale[1] = float(levelH[2]) / float(levelH[3]);
                 cb.jfaStep        = 0u;
+                // Keep thinSeed on both Bwd & Fwd L2 (gated by mismatch/cost pruning inside shader)
+                // so thin fast-moving occluders stay FB-consistent!
                 cb.passFlags      = 1u | ((backward && hasTemporalFlow) ? 2u : 0u) | 4u;
                 cb.zeroBias       = zeroBias;
                 UpdateCB(cb);
@@ -961,7 +965,8 @@ struct Engine::Impl {
                 cb.invDims[0] = 1.0f / float(levelW[2]);
                 cb.invDims[1] = 1.0f / float(levelH[2]);
                 cb.jfaStep    = l2Steps[sIdx];
-                cb.passFlags  = ((sIdx & 1u) ? 8u : 0u) | (isLast ? 16u : 0u);
+                // Forward L2 feeds FB consistency & runs MedianParabolic right after, so skip 12-tap localRefine!
+                cb.passFlags  = ((sIdx & 1u) ? 8u : 0u) | ((backward && isLast) ? 16u : 0u);
                 cb.zeroBias   = zeroBias;
                 UpdateCB(cb);
 
@@ -1322,8 +1327,8 @@ bool Engine::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, cons
         }
     }
 
-    // Allocate feature census pyramid: skip unused L1 census in Fast/Balanced & CpmLk Quality!
-    impl_->hasCensusL1 = isQuality && (config.backend != Backend::CpmLk);
+    // Allocate feature census pyramid: skip unused L1 census in Fast/Balanced, CpmLk Quality, and DisPP Quality!
+    impl_->hasCensusL1 = isQuality && (config.backend == Backend::Cpm);
     const uint32_t minCensusLevel = impl_->hasCensusL1 ? 1u : 2u;
     for (uint32_t s = 0; s < kCensusRingSize; ++s) {
         for (uint32_t L = minCensusLevel; L < impl_->numLevels; ++L) {

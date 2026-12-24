@@ -28,8 +28,8 @@ template <typename T>
 concept HasAuxMaskSrv = requires(const T& v) { v.auxMaskSrv; };
 static_assert(!HasAuxMaskTexture<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskTexture");
 static_assert(!HasAuxMaskSrv<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskSrv");
-static_assert(laminar::kVersionMajor == 0u && laminar::kVersionMinor == 3u && laminar::kVersionPatch == 1u,
-              "Expected Laminar v0.3.1 version constants");
+static_assert(laminar::kVersionMajor == 0u && laminar::kVersionMinor == 4u && laminar::kVersionPatch == 0u,
+              "Expected Laminar v0.4.0 version constants");
 
 using Microsoft::WRL::ComPtr;
 
@@ -1075,9 +1075,167 @@ bool TestStaticFlatHudBoxesOverPan(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     return (meanMag < 0.10) && (leakPct < 1.0) && (bgEpe < 0.60);
 }
 
-// v0.3.1 determinism & version test: repeated runs on identical inputs must produce bit-identical FlowBackward.
+// v0.4.0 regression test (1): 3D orbital/radial noisy dark-textured moving scene (where opposing top/bottom
+// motion cancels globalMv near 0) must keep dense zero-hole rate (|mv| < 0.25 px) strictly < 1.0%!
+bool Test3DRadialNoisyZeroHoleRate(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::Backend backend) {
+    const uint32_t W = 640;
+    const uint32_t H = 360;
+    laminar::Config cfg{};
+    cfg.width   = W;
+    cfg.height  = H;
+    cfg.backend = backend;
+    cfg.preset  = laminar::Preset::Balanced;
+
+    laminar::Engine engine;
+    if (!engine.Initialize(dev, ctx, cfg)) return false;
+
+    auto makeOrbitFrame = [&](int fIdx, std::vector<uint8_t>& rgba) {
+        rgba.resize(static_cast<size_t>(W) * H * 4u);
+        for (uint32_t y = 0; y < H; ++y) {
+            // Opposing top (+8..+11 px right) vs bottom (-8..-11 px left) perspective orbit -> globalMv ~= 0
+            bool  topHalf = (y < H / 2u);
+            float distMid = std::abs(float(y) - 0.5f * float(H)) / (0.5f * float(H));
+            float speedX  = (topHalf ? 1.0f : -1.0f) * (7.5f + 3.5f * distMid);
+            float shiftX  = speedX * float(fIdx);
+            float shiftY  = (topHalf ? -0.6f : 0.6f) * float(fIdx);
+            for (uint32_t x = 0; x < W; ++x) {
+                float sx = float(x) - shiftX;
+                float sy = float(y) - shiftY;
+                // Dark low-contrast asphalt/concrete texture + per-frame 1.5% temporal noise
+                float n1 = ValueNoise2D(sx * 0.055f, sy * 0.055f, 131u);
+                float n2 = ValueNoise2D(sx * 0.16f,  sy * 0.16f,  257u);
+                float n3 = ValueNoise2D(sx * 0.38f,  sy * 0.38f,  389u);
+                float base = 0.11f + 0.18f * n1 + 0.11f * n2 + 0.06f * n3;
+                float jitter = (Hash2D(x + uint32_t(fIdx) * 37u, y + uint32_t(fIdx) * 73u, 911u) - 0.5f) * 0.030f;
+                size_t idx = (static_cast<size_t>(y) * W + x) * 4u;
+                rgba[idx + 0] = ClampU8(base * 0.92f + jitter);
+                rgba[idx + 1] = ClampU8(base * 0.98f + jitter);
+                rgba[idx + 2] = ClampU8(base * 1.12f + jitter);
+                rgba[idx + 3] = 255u;
+            }
+        }
+    };
+
+    std::string err;
+    for (int f = 0; f < 5; ++f) {
+        std::vector<uint8_t> rgba;
+        makeOrbitFrame(f, rgba);
+        ComPtr<ID3D11Texture2D> t;
+        ComPtr<ID3D11ShaderResourceView> s;
+        if (!laminar::io::CreateTextureFromRgba8(dev, W, H, rgba.data(), t.GetAddressOf(), s.GetAddressOf(), err)) return false;
+        laminar::FrameInput inp{};
+        inp.colorSrv = s.Get();
+        if (!engine.Execute(inp)) return false;
+    }
+
+    auto view = engine.GetOutputView();
+    laminar::io::FlowImage bwd;
+    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err)) return false;
+
+    size_t zeroHoles = 0, total = 0, nans = 0;
+    for (uint32_t y = 24; y < H - 24; ++y) {
+        if (y >= H / 2u - 16u && y < H / 2u + 16u) continue; // exclude central shear seam
+        for (uint32_t x = 32; x < W - 32; ++x) {
+            size_t i = static_cast<size_t>(y) * W + x;
+            float vx = bwd.data[i * 2 + 0];
+            float vy = bwd.data[i * 2 + 1];
+            if (!std::isfinite(vx) || !std::isfinite(vy)) { nans++; continue; }
+            if (std::hypot(vx, vy) < 0.25f) zeroHoles++;
+            total++;
+        }
+    }
+    const double holePct = 100.0 * double(zeroHoles) / double(std::max<size_t>(total, 1));
+    std::cout << "[TEST v0.4.0 3D Radial/Noisy Zero-Hole] backend=" << laminar::BackendToString(backend)
+              << " zero_hole=" << holePct << "% nans=" << nans << "\n";
+    return (nans == 0) && (holePct < 1.0);
+}
+
+// v0.4.0 regression test (2): Dark-blue static top header bar during 2D UI horizontal scroll
+// must have 0% pan-bleed (mean_mag < 0.05, leak >= 0.1 < 0.5%) while scrolling UI cards track cleanly!
+bool TestDarkStaticTopBarDuringUiScroll(ID3D11Device* dev, ID3D11DeviceContext* ctx,
+                                        laminar::Backend backend, laminar::Preset preset) {
+    const uint32_t W = 640;
+    const uint32_t H = 360;
+    laminar::Config cfg{};
+    cfg.width   = W;
+    cfg.height  = H;
+    cfg.backend = backend;
+    cfg.preset  = preset;
+
+    laminar::Engine engine;
+    if (!engine.Initialize(dev, ctx, cfg)) return false;
+
+    auto makeUiFrame = [&](int fIdx, std::vector<uint8_t>& rgba) {
+        // Scrolling textured UI grid below y = 76 (+8 px right -> GT mv.x = -8.0)
+        GenerateTexturedFrame(W, H, 8.0f * float(fIdx), 0.0f, 0.0f, 1200u + uint32_t(fIdx), rgba);
+        // Dark-blue static top header bar y in [0, 76) with static currency/tab icons (matching Asphalt garage UI)
+        for (uint32_t y = 0; y < 76u; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                uint8_t r = 16, g = 24, b = 46;
+                // Static crisp header icons & separator bar
+                if (y >= 73u) { r = 42; g = 58; b = 96; }
+                else if (y >= 16u && y < 38u && ((x >= 24u && x < 76u) || (x >= 260u && x < 340u) || (x >= 520u && x < 612u))) {
+                    r = 225; g = 230; b = 240;
+                }
+                size_t idx = (static_cast<size_t>(y) * W + x) * 4u;
+                rgba[idx + 0] = r;
+                rgba[idx + 1] = g;
+                rgba[idx + 2] = b;
+                rgba[idx + 3] = 255u;
+            }
+        }
+    };
+
+    std::string err;
+    for (int f = 0; f < 5; ++f) {
+        std::vector<uint8_t> rgba;
+        makeUiFrame(f, rgba);
+        ComPtr<ID3D11Texture2D> t;
+        ComPtr<ID3D11ShaderResourceView> s;
+        if (!laminar::io::CreateTextureFromRgba8(dev, W, H, rgba.data(), t.GetAddressOf(), s.GetAddressOf(), err)) return false;
+        laminar::FrameInput inp{};
+        inp.colorSrv = s.Get();
+        if (!engine.Execute(inp)) return false;
+    }
+
+    auto view = engine.GetOutputView();
+    laminar::io::FlowImage bwd;
+    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err)) return false;
+
+    double sumMag = 0.0;
+    size_t leakCnt = 0, barTotal = 0;
+    for (uint32_t y = 6; y < 68u; ++y) {
+        for (uint32_t x = 8; x < W - 8; ++x) {
+            size_t i = static_cast<size_t>(y) * W + x;
+            double mag = std::hypot(double(bwd.data[i * 2 + 0]), double(bwd.data[i * 2 + 1]));
+            sumMag += mag;
+            if (mag >= 0.10) leakCnt++;
+            barTotal++;
+        }
+    }
+    double scrollEpeSum = 0.0;
+    size_t scrollCnt = 0;
+    for (uint32_t y = 120; y < H - 24; ++y) {
+        for (uint32_t x = 40; x < W - 40; ++x) {
+            size_t i = static_cast<size_t>(y) * W + x;
+            scrollEpeSum += std::hypot(double(bwd.data[i * 2 + 0]) - (-8.0), double(bwd.data[i * 2 + 1]));
+            scrollCnt++;
+        }
+    }
+
+    const double meanMag   = sumMag / double(std::max<size_t>(barTotal, 1));
+    const double leakPct   = 100.0 * double(leakCnt) / double(std::max<size_t>(barTotal, 1));
+    const double scrollEpe = scrollEpeSum / double(std::max<size_t>(scrollCnt, 1));
+    const char* pStr = (preset == laminar::Preset::Quality) ? "quality" : "balanced";
+    std::cout << "[TEST v0.4.0 Dark Static Top-Bar UI Scroll] backend=" << laminar::BackendToString(backend)
+              << "/" << pStr << " mean_mag=" << meanMag << " leak>=0.1=" << leakPct
+              << "% scroll_epe=" << scrollEpe << "\n";
+    return (meanMag < 0.05) && (leakPct < 0.5) && (scrollEpe < 0.60);
+}
+
+// v0.4.0 determinism & version test: repeated runs on identical inputs must produce bit-identical FlowBackward.
 bool TestDeterminismAndVersion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
-    if (std::strcmp(laminar::kVersionString, "0.3.1") != 0) {
+    if (std::strcmp(laminar::kVersionString, "0.4.0") != 0) {
         std::cerr << "[FAIL] Unexpected version string: " << laminar::kVersionString << "\n";
         return false;
     }
@@ -1150,12 +1308,17 @@ int main() {
         allOk &= TestStationaryShimmerAndMovingForeground(dev.Get(), ctx.Get(), b);
         allOk &= TestGlobalPanZeroLockRelaxation(dev.Get(), ctx.Get(), b);
         allOk &= TestLargeStepFlatCelPropagation(dev.Get(), ctx.Get(), b);
+        allOk &= Test3DRadialNoisyZeroHoleRate(dev.Get(), ctx.Get(), b);
     }
 
     allOk &= TestStaticFlatHudBoxesOverPan(dev.Get(), ctx.Get(), laminar::Backend::DisPP, laminar::Preset::Balanced);
     allOk &= TestStaticFlatHudBoxesOverPan(dev.Get(), ctx.Get(), laminar::Backend::DisPP, laminar::Preset::Quality);
     allOk &= TestStaticFlatHudBoxesOverPan(dev.Get(), ctx.Get(), laminar::Backend::CpmLk, laminar::Preset::Balanced);
     allOk &= TestStaticFlatHudBoxesOverPan(dev.Get(), ctx.Get(), laminar::Backend::CpmLk, laminar::Preset::Quality);
+    allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::DisPP, laminar::Preset::Balanced);
+    allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::DisPP, laminar::Preset::Quality);
+    allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::CpmLk, laminar::Preset::Balanced);
+    allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::CpmLk, laminar::Preset::Quality);
     allOk &= TestSceneCutInstantReset(dev.Get(), ctx.Get());
 
     if (!allOk) {

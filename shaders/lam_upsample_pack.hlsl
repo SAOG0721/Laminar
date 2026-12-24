@@ -45,6 +45,36 @@ RWTexture2D<float2>         g_outFlowBwd    : register(u0);
 RWTexture2D<float2>         g_outHistL0     : register(u1); // .r = uiPersist, .g = prevY (next frame's prev2Y)
 
 groupshared float4 s_upCurrL0[10][10];
+groupshared float2 s_upCoarseFlow[7][7];
+
+// Compact [loop] 4-neighbor static check (avoids 3x unrolled copies & cuts VGPRs/slots!).
+uint CountStaticCrossNbrs(int2 p, int lx, int ly, int2 maxL0, float thr) {
+    static const int2 kNbr4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+    uint cnt = 0u;
+    [loop]
+    for (int i = 0; i < 4; ++i) {
+        int2   off = kNbr4[i];
+        int2   qn  = clamp(p + off, int2(0, 0), maxL0);
+        float3 cq  = s_upCurrL0[ly + off.y][lx + off.x].rgb;
+        float3 pq  = g_prevL0.Load(int3(qn, 0)).rgb;
+        if (ColorDiffYCoCg(cq, pq) < thr) cnt++;
+    }
+    return cnt;
+}
+
+// Compact helper for anti-aliased coarse uniform band verification (cuts 5 loops -> 1, -200 slots & -5 VGPRs!).
+bool CheckCoarseUniformRun(int2 cc, int2 dir, int step, int endOff, int count, float3 refRgb) {
+    [loop]
+    for (int i = 1; i <= count; ++i) {
+        int dOff = (i == count) ? endOff : (i * step);
+        float tol = (i == 1) ? 0.016f : ((i < count) ? 0.018f : 0.020f);
+        float4 ct = g_currCoarseCol.Load(int3(cc + dir * dOff, 0));
+        if (ct.w >= 0.025f || ColorDiffYCoCg(refRgb, ct.rgb) >= tol) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // Sharp color-weighted 5-tap cross full-res photometric reprojection error using LDS currL0.
 float EvalFull5TapPhoto(int2 p, int lx, int ly, float2 v) {
@@ -61,8 +91,8 @@ float EvalFull5TapPhoto(int2 p, int lx, int ly, float2 v) {
     for (int i = 0; i < 4; ++i) {
         int2 off = kCross4[i];
         float4 cq = s_upCurrL0[ly + off.y][lx + off.x];
-        float  w  = exp(-ColorDiffYCoCg(c0.rgb, cq.rgb) * 24.0f);
-        if (w > 0.05f) {
+        float  w  = exp(-ColorDiffYCoCg(c0.rgb, cq.rgb) * 12.0f);
+        if (w > 0.03f) {
             float4 sq = g_prevL0.SampleLevel(g_linearClamp, PixelToUv(float2(p + off) + v, g_invFullDims), 0.0f);
             eSum += w * (ColorDiffYCoCg(cq.rgb, sq.rgb) + 0.16f * abs(cq.w - sq.w));
             wSum += w;
@@ -75,7 +105,9 @@ float EvalFull5TapPhoto(int2 p, int lx, int ly, float2 v) {
 void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gidx : SV_GroupIndex) {
     int2 tileOrigin = int2(gid.xy) * 8 - int2(1, 1);
     int2 maxL0      = int2(g_fullDims) - int2(1, 1);
+    int2 maxCoarse  = int2(g_coarseDims) - int2(1, 1);
 
+    // Preload 10x10 full-res L0 tile into LDS (100 texels across 64 threads, 1600 B LDS).
     [unroll]
     for (uint i = 0u; i < 2u; ++i) {
         uint idx = gidx + i * 64u;
@@ -85,6 +117,17 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             int2 sp = clamp(tileOrigin + int2(tx, ty), int2(0, 0), maxL0);
             s_upCurrL0[ty][tx] = g_currL0.Load(int3(sp, 0));
         }
+    }
+
+    // Preload 7x7 pre-scaled coarse flow tile (covers both L2 1/4x and L1 1/2x + +/-1 halo, 392 B LDS!).
+    float2 minUv     = (float2(gid.xy * 8u) + 0.5f) * g_invFullDims;
+    int2   cMin      = clamp(int2(round(minUv * float2(g_coarseDims) - 0.5f)), int2(0, 0), maxCoarse);
+    int2   cTileBase = cMin - int2(1, 1);
+    if (gidx < 49u) {
+        uint cy = gidx / 7u;
+        uint cx = gidx - cy * 7u;
+        int2 cp = clamp(cTileBase + int2(cx, cy), int2(0, 0), maxCoarse);
+        s_upCoarseFlow[cy][cx] = SanitizeFlow(g_coarseFlow.Load(int3(cp, 0))) * g_coarseToFullScale;
     }
     GroupMemoryBarrierWithGroupSync();
 
@@ -128,10 +171,65 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     float  globalMag = length(globalMv);
     float  panActive = smoothstep(0.75f, 1.75f, globalMag);
 
-    // 5-tap cross local edge energy from LDS (0 global cost) + strictly gated color-weighted
-    // 3-frame luma oscillation vs monotonic motion cue.
-    // Skips 8 full-res global texture loads on fast-pan moving interiors (diff0 > 0.065) & identical pixels!
     static const int2 kPatch4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
+
+    // Sample synchronized Aux (auxL1 in Quality, auxL2 in Fast/Balanced) + LDS Phase 1 5-tap coarse flow
+    // BEFORE oscillation patch / localEdge so smooth moving interiors can early-exit in ~30 cycles!
+    float2 fullUv    = (float2(p) + 0.5f) * g_invFullDims;
+    float4 coarseAux = g_coarseAux.SampleLevel(g_linearClamp, fullUv, 0.0f);
+    bool   isDisocc  = (coarseAux.g > 0.55f);
+
+    float2 pcFloat = fullUv * float2(g_coarseDims) - 0.5f;
+    int2   cCenter = clamp(int2(round(pcFloat)), int2(0, 0), maxCoarse);
+    int2   cl      = clamp(cCenter - cTileBase, int2(1, 1), int2(5, 5));
+
+    // Phase 1: Zero-global-load 5-tap cross coarse flow pre-check directly from LDS!
+    float2 centerFlow = s_upCoarseFlow[cl.y][cl.x];
+    float  mC         = length(centerFlow);
+    float  maxSpread  = 0.0f;
+    float  bgMaxMag   = mC;
+    uint   bgMovingCnt = (mC > 1.25f) ? 1u : 0u;
+    bool   hasLocalStaticAnchor = (mC < 1.0f);
+
+    [unroll]
+    for (int ci = 0; ci < 4; ++ci) {
+        int2   off = kPatch4[ci];
+        float2 cv  = s_upCoarseFlow[cl.y + off.y][cl.x + off.x];
+        float  mag = length(cv);
+        maxSpread  = max(maxSpread, length(cv - centerFlow));
+        bgMaxMag   = max(bgMaxMag, mag);
+        if (mag > 1.25f) bgMovingCnt++;
+        if (mag < 1.0f)  hasLocalStaticAnchor = true;
+    }
+
+    // Warp-coherent early exit on smooth coherent moving interiors (~75-95% of pixels!):
+    // When every coarse neighbor moves coherently (spread < 0.90, !isDisocc, >= 2.6 px, not stalled vs globalMv),
+    // prevUi < 0.18, and pixel is NOT multi-frame stationary (diff0 >= 0.020 || diff2Y >= 0.022),
+    // all downstream stages (L0 polish, wideUniform, zero-snap, uiPersist, pan-rescue, flickerLock)
+    // are provably no-ops -> skip finalPreSample & retire entire warp immediately!
+    bool notMultiFrameStatic = (diff0 >= 0.020f) || (prev2Valid && diff2Y >= 0.022f);
+    if (maxSpread < 0.90f && !isDisocc && mC >= 2.65f && bgMovingCnt >= 5u && !hasLocalStaticAnchor
+        && prevUi < 0.18f && notMultiFrameStatic && meta.flickerFloor <= 0.020f) {
+        float2 vFast = SanitizeFlow(g_coarseFlow.SampleLevel(g_linearClamp, fullUv, 0.0f)) * g_coarseToFullScale;
+        float  vFastSq = dot(vFast, vFast);
+        if (vFastSq >= 6.76f && vFastSq >= 0.4225f * globalMag * globalMag) {
+            g_outFlowBwd[uPos] = vFast;
+            g_outHistL0[uPos]  = float2(0.0f, prevSame.x);
+            return;
+        }
+    }
+
+    // Keep physical +/-4 full-res px static HUD anchor reach identical between Quality (L1) and Balanced (L2).
+    if (!hasLocalStaticAnchor && g_coarseToFullScale.x < 3.0f && diff0 < 0.045f) {
+        [loop]
+        for (int ci2 = 0; ci2 < 4; ++ci2) {
+            int2   cp2 = clamp(cCenter + kPatch4[ci2] * 2, int2(0, 0), maxCoarse);
+            float2 cv2 = SanitizeFlow(g_coarseFlow.Load(int3(cp2, 0))) * g_coarseToFullScale;
+            if (length(cv2) < 1.0f) hasLocalStaticAnchor = true;
+        }
+    }
+
+    // 5-tap cross local edge energy from LDS (0 global cost).
     float localEdge = currFeat.w;
     [unroll]
     for (int ei = 0; ei < 4; ++ei) {
@@ -139,17 +237,19 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         localEdge = max(localEdge, s_upCurrL0[ly + off.y][lx + off.x].w);
     }
 
+    // Strictly gated 3-frame luma oscillation vs monotonic motion cue:
+    // Only executes on stationary/slow/flicker/UI pixels where oscScore or monotonicDrift can act!
     float d1YPatch = diff0Y;
     float d2YPatch = diff2Y;
     bool  needOscPatch = prev2Valid
         && ((meta.flickerFloor > 0.008f)
-            || (globalMag < 2.0f && (diff0Y > 0.0025f || diff2Y > 0.0025f))
-            || (diff0 < 0.065f && (prevUi > 0.05f || diff0Y > 0.0025f)));
+            || (mC < 2.5f && (diff0Y > 0.0025f || diff2Y > 0.0025f))
+            || (diff0 < 0.045f && prevUi > 0.08f));
     if (needOscPatch) {
         float wPatch = 1.5f;
         float d1Sum  = 1.5f * diff0Y;
         float d2Sum  = 1.5f * diff2Y;
-        [unroll]
+        [loop]
         for (int pi = 0; pi < 4; ++pi) {
             int2   off = kPatch4[pi];
             float4 cq  = s_upCurrL0[ly + off.y][lx + off.x];
@@ -175,36 +275,6 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             oscScore = saturate((d1YPatch - d2YPatch) / max(d1YPatch, 0.004f));
         }
         isMonotonicDrift = (d1YPatch > 0.0012f) && (d2YPatch > d1YPatch * 1.15f);
-    }
-
-    // Sample synchronized Aux (auxL1 in Quality, auxL2 in Fast/Balanced) BEFORE boundary selection
-    // so confirmed disocclusions never chase accidental Prev texture matches!
-    float2 fullUv    = (float2(p) + 0.5f) * g_invFullDims;
-    float4 coarseAux = g_coarseAux.SampleLevel(g_linearClamp, fullUv, 0.0f);
-    bool   isDisocc  = (coarseAux.g > 0.55f);
-
-    // Map full-res pixel center to coarse solver grid.
-    float2 pcFloat   = fullUv * float2(g_coarseDims) - 0.5f;
-    int2   cCenter   = int2(round(pcFloat));
-    int2   maxCoarse = int2(g_coarseDims) - int2(1, 1);
-
-    // Phase 1: Ultra-fast 5-tap cross L1-cached coarse flow pre-check (5 inline loads, 0 loops!).
-    float2 centerFlow = SanitizeFlow(g_coarseFlow.Load(int3(clamp(cCenter, int2(0, 0), maxCoarse), 0))) * g_coarseToFullScale;
-    float  mC         = length(centerFlow);
-    float  maxSpread  = 0.0f;
-    float  bgMaxMag   = mC;
-    uint   bgMovingCnt = (mC > 1.25f) ? 1u : 0u;
-    bool   hasLocalStaticAnchor = (mC < 1.0f);
-
-    [unroll]
-    for (int ci = 0; ci < 4; ++ci) {
-        int2   cp  = clamp(cCenter + kPatch4[ci], int2(0, 0), maxCoarse);
-        float2 cv  = SanitizeFlow(g_coarseFlow.Load(int3(cp, 0))) * g_coarseToFullScale;
-        float  mag = length(cv);
-        maxSpread  = max(maxSpread, length(cv - centerFlow));
-        bgMaxMag   = max(bgMaxMag, mag);
-        if (mag > 1.25f) bgMovingCnt++;
-        if (mag < 1.0f)  hasLocalStaticAnchor = true;
     }
 
     // Phase 2: Smooth-interior fast path (~70-92% of pixels: 1 hardware bilinear flow sample + 1 L0 fetch!)
@@ -236,8 +306,9 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         };
         [loop]
         for (int si = 0; si < 9; ++si) {
-            int2   cp  = clamp(cCenter + kScan9[si], int2(0, 0), maxCoarse);
-            float2 cv  = SanitizeFlow(g_coarseFlow.Load(int3(cp, 0))) * g_coarseToFullScale;
+            int2   off = kScan9[si];
+            int2   cp  = clamp(cCenter + off, int2(0, 0), maxCoarse);
+            float2 cv  = s_upCoarseFlow[cl.y + off.y][cl.x + off.x];
             float  mag = length(cv);
             maxSpread  = max(maxSpread, length(cv - centerFlow));
             bgMaxMag   = max(bgMaxMag, mag);
@@ -255,12 +326,16 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
                 lastEvV    = cv;
             }
             float photoR = ColorDiffYCoCg(currFeat.rgb, lastWarped.rgb) + 0.22f * abs(currFeat.w - lastWarped.w);
+            // When majority of coarse neighborhood is moving, prevent a lone coarse (0,0) hole
+            // from winning on dark-concrete noise ties and spawning a cloud of 1px L0 holes!
+            float zeroHolePen = (!isDisocc && bgMovingCnt >= 3u && mag < 0.5f && (diff0 > 0.006f || localEdge < 0.030f))
+                ? 0.022f : 0.0f;
 
             float energy = isDisocc
                 ? (0.35f * photoR + 0.65f * colAff + 0.025f * spatDist + oobPen)
-                : (photoR + 0.24f * colAff + 0.008f * spatDist + oobPen);
+                : (photoR + 0.24f * colAff + 0.008f * spatDist + oobPen + zeroHolePen);
 
-            float w = exp(-22.0f * min(energy, 0.60f));
+            float w = exp((hasLocalStaticAnchor ? -22.0f : -16.0f) * min(energy, 0.60f));
             smoothFlow += w * cv;
             smoothW    += w;
 
@@ -277,7 +352,8 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             }
         }
 
-        nearBoundary = (!isDisocc) && ((maxSpread > 1.5f) || (localEdge > 0.025f && mC < 0.50f && bgMaxMag > 1.5f));
+        float spreadThr = hasLocalStaticAnchor ? 1.5f : max(1.8f, 0.25f * bgMaxMag);
+        nearBoundary = (!isDisocc) && ((maxSpread > spreadThr) || (localEdge > 0.025f && mC < 0.50f && bgMaxMag > 1.5f));
 
         if (nearBoundary) {
             float2 bestBV = bestCoarseV;
@@ -285,10 +361,26 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
 
             if (altE < 1e20f && dot(altV - bestBV, altV - bestBV) > 0.50f) {
                 float e = EvalFull5TapPhoto(p, lx, ly, altV);
-                if (e < bestBE) { bestBE = e; bestBV = altV; }
+                bool bestIsZero = (length(bestBV) < 0.5f);
+                bool altIsZero  = (length(altV)   < 0.5f);
+                if (bgMovingCnt >= 2u && bestIsZero != altIsZero) {
+                    // Majority moving coarse neighborhood: require genuine spatially coherent static HUD proof
+                    // (>= 2 static cross neighbors + strong 5-tap margin) so lone 1px dark speckles never snap!
+                    float eZero = bestIsZero ? bestBE : e;
+                    float eMov  = bestIsZero ? e      : bestBE;
+                    bool  staticWins = false;
+                    if (eZero < 0.045f && eMov > max(eZero * 1.45f, eZero + 0.025f)) {
+                        staticWins = (CountStaticCrossNbrs(p, lx, ly, maxL0, 0.032f) >= 2u);
+                    }
+                    if (bestIsZero && !staticWins) { bestBE = e; bestBV = altV; }
+                    else if (altIsZero && staticWins) { bestBE = e; bestBV = altV; }
+                } else if (e < bestBE) {
+                    bestBE = e; bestBV = altV;
+                }
             }
 
             // Pick best single extra candidate from +/-2 reach + globalMv, then 5-tap verify ONCE!
+            // Never clone a (0,0) hole from +/-2 coarse pixels away into a moving neighborhood!
             static const int2 kReach2[4] = { int2(-2, 0), int2(2, 0), int2(0, -2), int2(0, 2) };
             float  bestRE1 = 1e30f;
             float2 bestRV  = bestBV;
@@ -296,6 +388,7 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             for (int r2 = 0; r2 < 4; ++r2) {
                 int2   rp = clamp(cCenter + kReach2[r2], int2(0, 0), maxCoarse);
                 float2 rv = SanitizeFlow(g_coarseFlow.Load(int3(rp, 0))) * g_coarseToFullScale;
+                if (bgMovingCnt >= 3u && length(rv) < 0.5f) continue;
                 if (dot(rv - bestBV, rv - bestBV) > 1.0f) {
                     float2 rpPrev = float2(p) + rv;
                     float  oobR = IsInsideBounds(rpPrev, float2(g_fullDims)) ? 0.0f : 0.16f;
@@ -313,7 +406,12 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             }
             if (bestRE1 < 1e20f) {
                 float e = EvalFull5TapPhoto(p, lx, ly, bestRV) + 0.002f;
-                if (e < bestBE) { bestBE = e; bestBV = bestRV; }
+                if (bgMovingCnt >= 2u && length(bestBV) < 0.5f && length(bestRV) >= 1.25f) {
+                    bool staticWins = (bestBE < 0.045f) && (e > max(bestBE * 1.45f, bestBE + 0.025f));
+                    if (!staticWins) { bestBE = e; bestBV = bestRV; }
+                } else if (e < bestBE) {
+                    bestBE = e; bestBV = bestRV;
+                }
             }
 
             vOut          = bestBV;
@@ -392,16 +490,17 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             if (dot(dv, dv) > 0.0012f && eBefore > 0.0012f) {
                 float2 vRef = vOut + dv;
                 if (IsInsideBounds(float2(p) + vRef, float2(g_fullDims))) {
-                    float  eSum1 = 0.0f;
-                    float4 sRef0 = finalPreSample;
+                    float4 sRef0 = g_prevL0.SampleLevel(g_linearClamp, PixelToUv(float2(p) + vRef, g_invFullDims), 0.0f);
+                    float  eSum1 = 1.5f * ColorDiffYCoCg(currFeat.rgb, sRef0.rgb);
                     [loop]
-                    for (int k1 = 0; k1 < 5; ++k1) {
-                        int2   off  = kCross5[k1];
+                    for (int k1 = 0; k1 < 4; ++k1) {
+                        int2   off  = kPatch4[k1];
                         float3 cTap = s_upCurrL0[ly + off.y][lx + off.x].rgb;
-                        float  w    = (k1 == 0) ? 1.5f : exp(-ColorDiffYCoCg(currFeat.rgb, cTap) * 10.0f);
-                        float4 s4   = g_prevL0.SampleLevel(g_linearClamp, PixelToUv(float2(p + off) + vRef, g_invFullDims), 0.0f);
-                        if (k1 == 0) sRef0 = s4;
-                        eSum1 += w * ColorDiffYCoCg(cTap, s4.rgb);
+                        float  w    = exp(-ColorDiffYCoCg(currFeat.rgb, cTap) * 10.0f);
+                        if (w > 0.05f) {
+                            float3 s3 = g_prevL0.SampleLevel(g_linearClamp, PixelToUv(float2(p + off) + vRef, g_invFullDims), 0.0f).rgb;
+                            eSum1 += w * ColorDiffYCoCg(cTap, s3);
+                        }
                     }
                     float eAfter   = eSum1 * invWSum;
                     bool  fromZero = (dot(vOut, vOut) <= 0.01f);
@@ -416,54 +515,62 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         }
     }
 
-    // Unanchored large uniform flat sky/background band rescue (handles both (0,0) stalls AND
-    // 1D normal-flow stalls on wide horizontal cel sky bands without ever touching static HUD boxes!).
-    // Requires STRICT unclamped >= 64 px continuous vertical uniform span AND >= 180 px horizontal
-    // uniform span (with intermediate taps so corner HUD boxes <=179px wide AND subtitle bars <=63px tall are 100% immune!).
+    // Unanchored large uniform flat sky/background band rescue via compact CheckCoarseUniformRun helper.
     bool wideUniform = false;
     if (localEdge < 0.020f && diff0 < 0.025f && coarseAux.a < 0.14f && coarseAux.r < 0.45f
-        && globalMag > 2.5f && prevUi < 0.08f && oscScore < 0.25f) {
-        float vLen = length(vOut);
-        bool stalledVsGlobal = (vLen < 0.65f * globalMag)
-                            && (length(vOut - globalMv) > 0.35f * globalMag)
-                            && (dot(vOut, globalMv) >= -0.5f);
-        if (stalledVsGlobal) {
+        && globalMag > 2.5f && prevUi < 0.08f && oscScore < 0.25f
+        && dot(vOut, vOut) < 0.4225f * globalMag * globalMag) {
+        if (length(vOut - globalMv) > 0.35f * globalMag && dot(vOut, globalMv) >= -0.5f) {
+            uint hHalfU = max(uint(round(90.0f / max(g_coarseToFullScale.x, 1.0f))), g_coarseDims.x / 8u);
+            uint vSpanU = max(uint(round(64.0f / max(g_coarseToFullScale.y, 1.0f))), g_coarseDims.y / 6u);
+            int  hHalf  = int(hHalfU);
+            int  hStep  = int(max(1u, hHalfU / 3u));
+            int  vSpan  = int(vSpanU);
+            int  vStep  = int(max(1u, vSpanU / 3u));
+            int  vHalf  = int(max(1u, vSpanU >> 1u));
+
+            float4 c0C = g_currCoarseCol.Load(int3(cCenter, 0));
             bool hOk = false;
-            if (p.x >= 90 && p.x + 90 <= maxL0.x) {
-                hOk = (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(-30, 0), 0)).rgb) < 0.014f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(-60, 0), 0)).rgb) < 0.016f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(-90, 0), 0)).rgb) < 0.018f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2( 30, 0), 0)).rgb) < 0.014f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2( 60, 0), 0)).rgb) < 0.016f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2( 90, 0), 0)).rgb) < 0.018f);
-            } else if (p.x + 180 <= maxL0.x) {
-                hOk = (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2( 45, 0), 0)).rgb) < 0.014f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2( 90, 0), 0)).rgb) < 0.016f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(135, 0), 0)).rgb) < 0.016f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(180, 0), 0)).rgb) < 0.018f);
-            } else if (p.x >= 180) {
-                hOk = (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2( -45, 0), 0)).rgb) < 0.014f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2( -90, 0), 0)).rgb) < 0.016f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(-135, 0), 0)).rgb) < 0.016f)
-                   && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(-180, 0), 0)).rgb) < 0.018f);
+            if (c0C.w < 0.025f && ColorDiffYCoCg(currFeat.rgb, c0C.rgb) < 0.016f) {
+                if (cCenter.x >= hHalf && cCenter.x + hHalf <= maxCoarse.x) {
+                    hOk = CheckCoarseUniformRun(cCenter, int2(-1, 0), hStep, hHalf, 3, currFeat.rgb)
+                       && CheckCoarseUniformRun(cCenter, int2( 1, 0), hStep, hHalf, 3, currFeat.rgb);
+                } else if (cCenter.x + 2 * hHalf <= maxCoarse.x || cCenter.x >= 2 * hHalf) {
+                    int sgn = (cCenter.x + 2 * hHalf <= maxCoarse.x) ? 1 : -1;
+                    hOk = CheckCoarseUniformRun(cCenter, int2(sgn, 0), int(max(1u, hHalfU >> 1u)), 2 * hHalf, 4, currFeat.rgb);
+                }
             }
 
             bool vOk = false;
+            int  vCheckY = 0;
             if (hOk) {
-                bool vUp = (p.y >= 64)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0, -20), 0)).rgb) < 0.014f)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0, -42), 0)).rgb) < 0.016f)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0, -64), 0)).rgb) < 0.018f);
-                bool vDn = (!vUp) && (p.y + 64 <= maxL0.y)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0,  20), 0)).rgb) < 0.014f)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0,  42), 0)).rgb) < 0.016f)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0,  64), 0)).rgb) < 0.018f);
-                bool vMid = (!vUp && !vDn) && (p.y >= 32 && p.y + 32 <= maxL0.y)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0, -16), 0)).rgb) < 0.014f)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0, -32), 0)).rgb) < 0.016f)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0,  16), 0)).rgb) < 0.014f)
-                        && (ColorDiffYCoCg(currFeat.rgb, g_currL0.Load(int3(p + int2(0,  32), 0)).rgb) < 0.016f);
-                vOk = vUp || vDn || vMid;
+                if (cCenter.y >= vSpan && CheckCoarseUniformRun(cCenter, int2(0, -1), vStep, vSpan, 3, currFeat.rgb)) {
+                    vOk = true;
+                    vCheckY = -vHalf;
+                }
+                if (!vOk && cCenter.y + vSpan <= maxCoarse.y && CheckCoarseUniformRun(cCenter, int2(0, 1), vStep, vSpan, 3, currFeat.rgb)) {
+                    vOk = true;
+                    vCheckY = vHalf;
+                }
+                if (!vOk && cCenter.y >= vHalf && cCenter.y + vHalf <= maxCoarse.y) {
+                    int vQtr = int(max(1u, vSpanU >> 2u));
+                    if (CheckCoarseUniformRun(cCenter, int2(0, -1), vQtr, vHalf, 2, currFeat.rgb)
+                        && CheckCoarseUniformRun(cCenter, int2(0,  1), vQtr, vHalf, 2, currFeat.rgb)) {
+                        vOk = true;
+                        vCheckY = -vQtr;
+                    }
+                }
+                // Verify 2D rectangular uniformity (not just a '+' cross sneaking between static UI header icons!).
+                if (vOk) {
+                    int2 cRow2 = int2(cCenter.x, clamp(cCenter.y + vCheckY, 0, maxCoarse.y));
+                    if (cRow2.x >= hHalf && cRow2.x + hHalf <= maxCoarse.x) {
+                        vOk = CheckCoarseUniformRun(cRow2, int2(-1, 0), hStep, hHalf, 3, currFeat.rgb)
+                           && CheckCoarseUniformRun(cRow2, int2( 1, 0), hStep, hHalf, 3, currFeat.rgb);
+                    } else if (cRow2.x + 2 * hHalf <= maxCoarse.x || cRow2.x >= 2 * hHalf) {
+                        int sgn2 = (cRow2.x + 2 * hHalf <= maxCoarse.x) ? 1 : -1;
+                        vOk = CheckCoarseUniformRun(cRow2, int2(sgn2, 0), int(max(1u, hHalfU >> 1u)), 2 * hHalf, 4, currFeat.rgb);
+                    }
+                }
             }
 
             wideUniform = hOk && vOk;
@@ -479,8 +586,10 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         }
     }
 
-    // Discrete winner-take-all competition against explicit (0,0) with sharp boundary preservation
-    // AND exact global-pan zero-lock relaxation on moving non-UI pixels (boosts DLSS SR Moving PSNR!).
+    // Spatially coherent 5-tap / coarse-consensus competition against explicit (0,0):
+    // Eliminates the 1x1 unfiltered zero-snap lottery on moving 3D/2D interiors (H1) while
+    // preserving genuine static HUD edges/thin crosshairs and stationary S2 TAA shimmer lock!
+    float vOutLen      = length(vOut);
     float coarsePhotoR = nearBoundary
         ? boundaryBestE
         : (ColorDiffYCoCg(currFeat.rgb, finalPreSample.rgb) + 0.22f * abs(currFeat.w - finalPreSample.w));
@@ -489,73 +598,121 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         : (diff0 + 0.22f * abs(currFeat.w - prevSame.w));
     float texMask      = smoothstep(0.025f, 0.070f, localEdge);
 
-    bool crispBgMatch      = nearBoundary && (zeroRes > 0.045f) && (coarsePhotoR < 0.040f) && (coarsePhotoR < zeroRes * 0.65f);
-    bool panRelax          = (panActive > 0.0f) && (prevUi < 0.35f);
-    bool hasStaticEvidence = (!crispBgMatch) && ((coarsePhotoR > zeroRes + 0.010f) || (texMask > 0.35f && !isMonotonicDrift && !panRelax));
+    bool movingNeighborhood = (bgMovingCnt >= 4u) && (!hasLocalStaticAnchor) && (vOutLen > 1.25f);
+    bool crispBgMatch       = nearBoundary && (zeroRes > 0.045f) && (coarsePhotoR < 0.040f) && (coarsePhotoR < zeroRes * 0.65f);
+    bool panRelax           = (panActive > 0.0f) && (prevUi < 0.48f);
 
-    if (hasStaticEvidence && !isMonotonicDrift) {
-        float relaxMul  = panRelax ? (1.0f - panActive) : 1.0f;
-        float zeroBonus = (g_zeroBias * texMask + 0.025f * oscScore + 0.55f * effFlick * texMask) * relaxMul;
-        float zeroE     = max(0.0f, zeroRes - zeroBonus) + (panRelax ? 0.004f * panActive : 0.0f);
-        float relGate   = (!panRelax && (effFlick > 0.008f || oscScore > 0.40f)) ? 0.32f : lerp(0.84f, 0.96f, panRelax ? panActive : 0.0f);
-        if (zeroE < coarsePhotoR && (coarsePhotoR > relGate * zeroRes || coarsePhotoR > zeroRes + 0.010f)) {
-            vOut = float2(0.0f, 0.0f);
+    if (!crispBgMatch && !isMonotonicDrift) {
+        if (!movingNeighborhood && vOutLen <= 1.50f) {
+            // Stationary / slow / S2 TAA shimmer regime: keep full static-lock strength.
+            bool hasStaticEvidence = (coarsePhotoR > zeroRes + 0.010f) || (texMask > 0.35f && !panRelax);
+            if (hasStaticEvidence) {
+                float relaxMul  = panRelax ? (1.0f - panActive) : 1.0f;
+                float zeroBonus = (g_zeroBias * texMask + 0.025f * oscScore + 0.55f * effFlick * texMask) * relaxMul;
+                float zeroE     = max(0.0f, zeroRes - zeroBonus) + (panRelax ? 0.004f * panActive : 0.0f);
+                float relGate   = (!panRelax && (effFlick > 0.008f || oscScore > 0.40f)) ? 0.32f : lerp(0.84f, 0.96f, panRelax ? panActive : 0.0f);
+                if (zeroE < coarsePhotoR && (coarsePhotoR > relGate * zeroRes || coarsePhotoR > zeroRes + 0.010f)) {
+                    vOut    = float2(0.0f, 0.0f);
+                    vOutLen = 0.0f;
+                }
+            }
+        } else {
+            // Shared 5-tap coherent static-snap verification for BOTH movingNeighborhood (thin HUD strokes)
+            // and Regime B (fast pixel near coarse static anchor) -> saves 2 inline EvalFull5TapPhoto copies!
+            bool allowHighFlick = (!movingNeighborhood) && (effFlick > 0.008f || oscScore > 0.40f);
+            bool prePass = movingNeighborhood
+                ? (diff0 < 0.020f && prev2Valid && diff2Y < 0.022f && (nearBoundary || coarsePhotoR > diff0 + 0.045f))
+                : ((diff0 < 0.042f || allowHighFlick) && (nearBoundary || coarsePhotoR > zeroRes + 0.022f));
+            if (prePass) {
+                uint reqNbr = movingNeighborhood ? 3u : 2u;
+                float nThr  = movingNeighborhood ? 0.025f : 0.036f;
+                uint sNbr   = allowHighFlick ? 4u : CountStaticCrossNbrs(p, lx, ly, maxL0, nThr);
+                if (sNbr >= reqNbr) {
+                    float warp5 = nearBoundary ? coarsePhotoR : EvalFull5TapPhoto(p, lx, ly, vOut);
+                    float zero5 = nearBoundary ? zeroRes      : EvalFull5TapPhoto(p, lx, ly, float2(0.0f, 0.0f));
+                    float zCap  = movingNeighborhood ? 0.022f : 0.045f;
+                    float mMul  = movingNeighborhood ? 2.25f  : 1.45f;
+                    float mAdd  = movingNeighborhood ? 0.060f : 0.028f;
+                    if ((zero5 < zCap || allowHighFlick) && warp5 > max(zero5 * mMul, zero5 + mAdd)) {
+                        vOut         = float2(0.0f, 0.0f);
+                        vOutLen      = 0.0f;
+                        coarsePhotoR = warp5;
+                        zeroRes      = zero5;
+                    }
+                }
+            }
         }
     }
 
     // Multi-frame Static UI / HUD persistence update (opaque + semi-transparent overlays like minimap/subtitles).
-    // Guard against 1D horizontal panning stripes (coarseAux.a < 0.32 with coarsePhotoR ~= zeroRes ~= 0)
-    // being mistaken for static HUD during active pan!
-    float staticProb     = 1.0f - smoothstep(0.018f, 0.068f, diff0);
-    bool  boundedStatic2 = (!prev2Valid) || (diff2Y < 0.046f);
+    // Requires genuine multi-frame stationarity (>= 3 frames via stepGain ~0.24 and threshold > 0.50)
+    // so a single-frame moving specular/shaded glitch NEVER latches sticky holes (H3), while semi-transparent
+    // HUD panels (alpha ~0.82-0.90) accumulate smoothly and lock cleanly by Frame 3!
+    float staticProb     = 1.0f - smoothstep(0.012f, 0.032f, diff0);
+    float semiProb       = 1.0f - smoothstep(0.028f, 0.058f, diff0);
+    bool  boundedStatic2 = (!prev2Valid) || (diff2Y < 0.044f);
     bool  hasMovingBg    = (bgMaxMag > 1.5f && bgMovingCnt >= 2u) || (globalMag > 2.0f);
 
-    bool  pan1DStripeTie = (panActive > 0.5f) && (globalMag < 5.5f) && (coarseAux.a < 0.32f) && (coarsePhotoR <= zeroRes + 0.012f);
-    bool uiTexturedEvidence = (localEdge > 0.025f) && (diff0 < 0.024f) && (!pan1DStripeTie)
-                           && (coarsePhotoR > zeroRes + 0.008f || length(vOut) < 0.35f);
-    bool uiFlatBoxEvidence  = (length(vOut) < 0.45f) && (globalMag > 2.0f) && (!pan1DStripeTie)
-                           && (diff0 < 0.050f) && boundedStatic2 && (!wideUniform);
-    bool semiTransEligible  = (globalMag > 5.0f) || (mC < 0.50f && !pan1DStripeTie) || (coarsePhotoR >= zeroRes * 0.78f && !pan1DStripeTie);
-    bool uiSemiTransEvidence = semiTransEligible && (globalMag > 2.5f) && (diff0 < 0.054f) && (diff0Y < 0.042f)
+    bool pan1DStripeTie      = (panActive > 0.5f) && (globalMag < 5.5f) && (coarseAux.a < 0.32f) && (coarsePhotoR <= zeroRes + 0.012f);
+    bool uiTexturedEvidence  = (localEdge > 0.025f) && (diff0 < 0.024f) && (!pan1DStripeTie)
+                            && (coarsePhotoR > zeroRes + 0.018f || vOutLen < 0.35f);
+    bool uiFlatBoxEvidence   = (vOutLen < 0.35f) && (globalMag > 2.0f) && (!pan1DStripeTie)
+                            && (diff0 < 0.028f) && boundedStatic2 && (!wideUniform);
+    bool flatStaticHudHold   = (prevUi >= 0.18f) && (globalMag > 2.0f) && (diff0 < 0.008f) && (localEdge < 0.020f)
+                            && boundedStatic2 && (!wideUniform) && (coarsePhotoR + 0.004f >= zeroRes);
+    bool semiTransEligible   = (!movingNeighborhood) && (!pan1DStripeTie) && ((mC < 0.75f) || (coarsePhotoR > zeroRes + 0.015f));
+    bool uiSemiTransEvidence = semiTransEligible && (globalMag > 2.5f) && (diff0 < 0.052f) && (diff0Y < 0.042f)
                             && boundedStatic2 && (!wideUniform)
-                            && (hasLocalStaticAnchor || prevUi > 0.10f);
+                            && (hasLocalStaticAnchor || prevUi > 0.20f);
     bool stationary2 = boundedStatic2 && (!isMonotonicDrift || (uiSemiTransEvidence && !crispBgMatch));
     bool uiCandidate = stationary2 && hasMovingBg && (!crispBgMatch)
-                    && (uiTexturedEvidence || uiFlatBoxEvidence || uiSemiTransEvidence)
+                    && (uiTexturedEvidence || uiFlatBoxEvidence || flatStaticHudHold || uiSemiTransEvidence)
                     && (oscScore < 0.35f);
 
     float uiPersist = prevUi;
-    if (diff0 > 0.075f || crispBgMatch || (isMonotonicDrift && !uiSemiTransEvidence)) {
+    if (diff0 > 0.062f || crispBgMatch || (isMonotonicDrift && !uiSemiTransEvidence)
+        || (movingNeighborhood && !flatStaticHudHold && (diff0 > 0.008f || coarsePhotoR + 0.004f < zeroRes))) {
         uiPersist = 0.0f;
-    } else if (staticProb > 0.22f && uiCandidate) {
-        float edgeBoost = 1.0f + 0.50f * currFeat.w;
-        float stepGain  = (uiTexturedEvidence && diff0 < 0.018f && coarsePhotoR > zeroRes + 0.022f) ? 0.62f : 0.52f;
-        uiPersist = saturate(prevUi + stepGain * staticProb * edgeBoost);
-    } else if (staticProb > 0.70f && stationary2 && length(vOut) < 0.35f && !pan1DStripeTie) {
+    } else if (uiCandidate) {
+        float probUse = (uiTexturedEvidence || uiFlatBoxEvidence || flatStaticHudHold) ? staticProb : semiProb;
+        if (probUse > 0.22f) {
+            float edgeBoost = 1.0f + 0.15f * currFeat.w;
+            float stepGain  = 0.24f;
+            uiPersist = saturate(prevUi + stepGain * probUse * edgeBoost);
+        } else {
+            uiPersist = max(0.0f, prevUi - 0.28f);
+        }
+    } else if (staticProb > 0.70f && stationary2 && vOutLen < 0.35f && !pan1DStripeTie) {
         uiPersist = prevUi * 0.94f;
     } else {
-        uiPersist = max(0.0f, prevUi - 0.40f);
+        uiPersist = max(0.0f, prevUi - 0.28f);
     }
 
-    // Lock confirmed static UI pixels strictly to (0,0) (including semi-transparent minimap & opaque HUD bars!).
-    bool lockedUi = (uiPersist > 0.38f) && (diff0 < 0.055f) && stationary2 && (!crispBgMatch)
-                 && ((uiSemiTransEvidence && globalMag > 5.0f) || coarsePhotoR + 0.006f >= zeroRes * 0.78f || length(vOut) < 0.50f);
+    // Lock confirmed multi-frame static UI pixels strictly to (0,0) (opaque HUD bars & semi-transparent minimap).
+    bool lockedUi = (uiPersist > 0.50f) && (diff0 < 0.052f) && stationary2 && (!crispBgMatch)
+                 && (!movingNeighborhood || flatStaticHudHold || (diff0 < 0.018f && coarsePhotoR > zeroRes + 0.040f))
+                 && (flatStaticHudHold
+                     || (uiSemiTransEvidence && globalMag > 5.0f && !movingNeighborhood)
+                     || coarsePhotoR + 0.004f >= zeroRes * 0.85f
+                     || vOutLen < 0.40f);
     if (lockedUi) {
-        vOut = float2(0.0f, 0.0f);
+        vOut    = float2(0.0f, 0.0f);
+        vOutLen = 0.0f;
     }
 
     // Global-pan stall rescue for low-contrast & 1D-aperture moving non-UI pixels:
     // - Strictly better match at globalMv (eGlob + 0.002 < diff0) -> rescues low-contrast moving pixels.
-    // - 1D stripe aperture tie (coarseAux.a < 0.32, eGlob <= diff0 + 0.002, and 2-step gWarp2 matches < 0.020)
-    //   -> rescues horizontal panning stripes (sr_pan_thin_detail) while never touching static HUD!
-    if (!lockedUi && panActive > 0.5f && prevUi < 0.20f && !uiTexturedEvidence && length(vOut) < 0.35f && !isDisocc) {
+    // - 1D stripe aperture tie requires motion/edge proof (diff0 > 0.004 || (localEdge > 0.025 && bgMovingCnt >= 1))
+    //   so bit-identical flat static UI header bars NEVER bleed globalMv!
+    if (!lockedUi && panActive > 0.5f && prevUi < 0.20f && !uiTexturedEvidence && vOutLen < 0.35f && !isDisocc) {
         float2 gPrev = float2(p) + globalMv;
         if (IsInsideBounds(gPrev, float2(g_fullDims))) {
             float4 gSamp = g_prevL0.SampleLevel(g_linearClamp, PixelToUv(gPrev, g_invFullDims), 0.0f);
             float  eGlob = ColorDiffYCoCg(currFeat.rgb, gSamp.rgb);
-            bool   rescueBetter = (eGlob + 0.0020f < diff0);
+            bool   rescueBetter = (diff0 > 0.004f) && (eGlob + 0.0020f < diff0);
             bool   rescue1DTie  = false;
-            if (!rescueBetter && coarseAux.a < 0.32f && eGlob <= diff0 + 0.0020f && eGlob < 0.020f) {
+            bool   allow1DTie   = (diff0 > 0.004f) || (localEdge > 0.025f && bgMovingCnt >= 1u);
+            if (!rescueBetter && allow1DTie && coarseAux.a < 0.32f && eGlob <= diff0 + 0.0020f && eGlob < 0.020f) {
                 float2 gPrev2 = float2(p) + 2.0f * globalMv;
                 if (IsInsideBounds(gPrev2, float2(g_fullDims))) {
                     float3 gS2 = g_prevL0.SampleLevel(g_linearClamp, PixelToUv(gPrev2, g_invFullDims), 0.0f).rgb;
@@ -569,10 +726,10 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     }
 
     // Note: macro-stationary high-flicker regime (flickerFloor > 0.020 && globalMag < 0.80) locks ALL
-    // Halton period-2/period-3 shimmer frames cleanly; during camera pan, suppress wagon-wheel flickerLock
-    // on non-UI moving pixels so panning thin textures never falsely zero-lock!
+    // Halton period-2/period-3 shimmer frames cleanly; during camera pan or coherent moving neighborhoods,
+    // suppress wagon-wheel flickerLock on non-UI moving pixels so moving textures never falsely zero-lock!
     bool globalFlickerRegime = (meta.flickerFloor > 0.020f) && (globalMag < 0.80f) && (length(vOut) < 1.50f);
-    bool allowOscLock        = !(panActive > 0.5f && prevUi < 0.35f);
+    bool allowOscLock        = !(panActive > 0.5f && prevUi < 0.48f) && (!movingNeighborhood);
     bool flickerLock         = (allowOscLock && prev2Valid && (oscScore > 0.52f) && (length(vOut) < 2.25f) && !isMonotonicDrift)
                              || globalFlickerRegime;
     bool epsLock             = (length(vOut) < 0.020f);
@@ -595,7 +752,9 @@ Texture2D<float4>             g_metaAuxIn  : register(t1);
 RWStructuredBuffer<FrameMeta> g_metaOut    : register(u0);
 
 groupshared float3 s_metaSum[256]; // (sumVx, sumVy, sumW)
+groupshared uint   s_metaMovCnt[256];
 groupshared float2 s_metaRef;
+groupshared uint   s_excludeStatic;
 
 [numthreads(16, 16, 1)]
 void CS_GlobalMetaReduce(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupIndex) {
@@ -622,6 +781,39 @@ void CS_GlobalMetaReduce(uint3 gtid : SV_GroupThreadID, uint gidx : SV_GroupInde
     w1 = max(0.002f, a1.r * a1.a * (1.0f - a1.g));
     w2 = max(0.002f, a2.r * a2.a * (1.0f - a2.g));
     w3 = max(0.002f, a3.r * a3.a * (1.0f - a3.g));
+
+    float m0 = length(v0);
+    float m1 = length(v1);
+    float m2 = length(v2);
+    float m3 = length(v3);
+
+    // Pre-pass: count clearly moving samples (|v| >= 1.0 px). When >= 25% of sampled coarse pixels
+    // are moving (>= 256 / 1024), exclude static pixels (|v| < 0.5 px) so Quality L1 static boosts
+    // or partial static HUD/UI bars NEVER collapse globalMv to ~0.25 px!
+    uint movCnt = ((m0 >= 1.0f) ? 1u : 0u) + ((m1 >= 1.0f) ? 1u : 0u)
+                + ((m2 >= 1.0f) ? 1u : 0u) + ((m3 >= 1.0f) ? 1u : 0u);
+    s_metaMovCnt[gidx] = movCnt;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint sm = 128u; sm > 0u; sm >>= 1u) {
+        if (gidx < sm) {
+            s_metaMovCnt[gidx] += s_metaMovCnt[gidx + sm];
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (gidx == 0u) {
+        s_excludeStatic = (s_metaMovCnt[0] >= 256u) ? 1u : 0u;
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    if (s_excludeStatic != 0u) {
+        if (m0 < 0.5f) w0 = 0.0f;
+        if (m1 < 0.5f) w1 = 0.0f;
+        if (m2 < 0.5f) w2 = 0.0f;
+        if (m3 < 0.5f) w3 = 0.0f;
+    }
 
     // Pass 1: Initial aperture-weighted mean.
     s_metaSum[gidx] = float3(v0 * w0 + v1 * w1 + v2 * w2 + v3 * w3, w0 + w1 + w2 + w3);

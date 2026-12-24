@@ -267,7 +267,13 @@ def _has_v03_providers(providers: Sequence[Dict[str, Any]]) -> bool:
     return any(_provider_family(p).startswith("Laminar v0.3") for p in providers)
 
 
-def _provider_style(provider: Dict[str, Any], has_v03: bool = True) -> Tuple[str, str, str]:
+def _has_v04_providers(providers: Sequence[Dict[str, Any]]) -> bool:
+    return any(_provider_family(p).startswith("Laminar v0.4") for p in providers)
+
+
+def _provider_style(
+    provider: Dict[str, Any], has_v03: bool = True, has_v04: bool = False
+) -> Tuple[str, str, str]:
     """Return `(color_hex, marker, effective_visual_tier)` for a Tier 2 provider."""
     fam = _provider_family(provider)
     if fam in PROVIDER_EXTRA_STYLES:
@@ -279,10 +285,10 @@ def _provider_style(provider: Dict[str, Any], has_v03: bool = True) -> Tuple[str
         return ("#94a3b8", "X", "ref")
     if fam in run_bench.FAMILY_STYLES:
         col, mk, raw_tier = run_bench.FAMILY_STYLES[fam]
-        return (col, mk, run_bench._effective_visual_tier(raw_tier, has_v03))
+        return (col, mk, run_bench._effective_visual_tier(raw_tier, has_v03, has_v04))
     inferred = baselines.get_method_family(pid)
     col, mk, raw_tier = run_bench.FAMILY_STYLES.get(inferred, ("#38bdf8", "h", "vendor"))
-    return (col, mk, run_bench._effective_visual_tier(raw_tier, has_v03))
+    return (col, mk, run_bench._effective_visual_tier(raw_tier, has_v03, has_v04))
 
 
 def _provider_short_label(provider: Dict[str, Any], prefer_zh: bool = False) -> str:
@@ -468,9 +474,14 @@ def build_magpie_recommendation_matrix(
         if parsed is not None:
             by_ver_variant[parsed] = p["id"]
 
+    has_v04 = any(ver == "v04" for ver, _ in by_ver_variant)
     has_v03 = any(ver == "v03" for ver, _ in by_ver_variant)
-    target_ver = "v03" if has_v03 else "v02"
-    target_ver_label = "v0.3" if has_v03 else "v0.2"
+    if has_v04:
+        target_ver, target_ver_label = "v04", "v0.4"
+    elif has_v03:
+        target_ver, target_ver_label = "v03", "v0.3"
+    else:
+        target_ver, target_ver_label = "v02", "v0.2"
 
     rows: List[Dict[str, Any]] = []
     for slot_key, backend_lbl, preset_zh, preset_en, role_zh, role_en, _ in MAGPIE_PRESET_SLOTS:
@@ -570,10 +581,12 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
     prov_by_id = {p["id"]: p for p in providers}
     consumers = sc["consumers"]
     norm_res = compute_consumer_normalized_scores(sc)
+    has_v04 = _has_v04_providers(providers)
     has_v03 = _has_v03_providers(providers)
+    focus_fam_prefix = "Laminar v0.4" if has_v04 else "Laminar v0.3"
     traj_src_lbl, traj_dst_lbl, traj_pairs = _find_provider_version_trajectories(providers)
 
-    fig_h = 13.8 if len(providers) >= 20 else 13.0
+    fig_h = 14.4 if len(providers) >= 24 else (13.8 if len(providers) >= 20 else 13.0)
     fig, axes = plt.subplots(2, 2, figsize=(19.0, fig_h), dpi=160)
     fig.patch.set_facecolor("#0f141b")
     ax_a, ax_b = axes[0]
@@ -587,7 +600,7 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
         fam = _provider_family(p)
         if fam not in seen_fams:
             seen_fams.add(fam)
-            col, mk, tier = _provider_style(p, has_v03=has_v03)
+            col, mk, tier = _provider_style(p, has_v03=has_v03, has_v04=has_v04)
             present_families.append((fam, col, mk, tier))
 
     def _style_ax(ax: plt.Axes, title: str, xlabel: str, ylabel: str) -> None:
@@ -739,7 +752,7 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
             if tier == "hollow":
                 ax.scatter(
                     [p["x"]], [p["y"]],
-                    s=58 if has_v03 else 78,
+                    s=54 if (has_v03 or has_v04) else 78,
                     facecolors="#0f141b", edgecolors=p["color"], marker=p["marker"],
                     linewidths=1.55, alpha=0.72, zorder=4.8,
                 )
@@ -803,7 +816,7 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
         lat = _finite_float(p.get("gpu_1080p_ms"))
         if lat is None:
             continue
-        col, mk, tier = _provider_style(p, has_v03=has_v03)
+        col, mk, tier = _provider_style(p, has_v03=has_v03, has_v04=has_v04)
         pts_a.append({
             "id": pid, "x": lat, "y": mean_psnr,
             "y_lo": min(psnrs), "y_hi": max(psnrs),
@@ -833,7 +846,7 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
             if thfa is None or ghost is None:
                 continue
             dssim = _finite_float(m.get("detail_ssim"))
-            col, mk, tier = _provider_style(p, has_v03=has_v03)
+            col, mk, tier = _provider_style(p, has_v03=has_v03, has_v04=has_v04)
             lbl = _provider_chart_label(p)
             if show_ssim_tag and dssim is not None:
                 lbl += f" (S:{dssim:.3f})"
@@ -874,7 +887,7 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
             lat = _finite_float(p.get("gpu_1080p_ms"))
             if lat is None:
                 continue
-            col, mk, tier = _provider_style(p, has_v03=has_v03)
+            col, mk, tier = _provider_style(p, has_v03=has_v03, has_v04=has_v04)
             pts_c.append({
                 "id": pid, "x": lat, "y": avg_sr,
                 "y_lo": min(vals), "y_hi": max(vals),
@@ -918,16 +931,16 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
     ax_d.set_xticks(np.arange(len(col_labels)))
     ax_d.set_xticklabels(col_labels, color="#e2e8f0", fontsize=8.3, fontweight="bold")
     y_lbls = [_provider_chart_label(prov_by_id[pid]) for pid in ranked_ids]
-    y_fs = 7.2 if len(ranked_ids) >= 20 else (7.6 if len(ranked_ids) >= 14 else 8.0)
+    y_fs = 6.7 if len(ranked_ids) >= 26 else (7.2 if len(ranked_ids) >= 20 else (7.6 if len(ranked_ids) >= 14 else 8.0))
     ax_d.set_yticks(np.arange(len(ranked_ids)))
     ax_d.set_yticklabels(y_lbls, color="#f1f5f9", fontsize=y_fs, fontweight="bold")
     for tick_lbl, pid in zip(ax_d.get_yticklabels(), ranked_ids):
         fam = _provider_family(prov_by_id[pid])
         if _is_oracle_provider(pid):
             tick_lbl.set_color("#fde047")
-        elif _is_zero_provider(pid) or fam.startswith("Laminar v0.1"):
+        elif _is_zero_provider(pid) or fam.startswith("Laminar v0.1") or (has_v04 and fam.startswith("Laminar v0.2")):
             tick_lbl.set_color("#94a3b8")
-        elif fam.startswith("Laminar v0.3"):
+        elif fam.startswith(focus_fam_prefix):
             tick_lbl.set_color("#67e8f9" if "DIS++" in fam else "#f0abfc")
         elif fam.startswith("NVIDIA OF"):
             tick_lbl.set_color("#bef264")
@@ -937,7 +950,7 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
 
     # Subtle separator before Overall column
     ax_d.axvline(len(CONSUMER_ORDER) - 0.5, color="#f8fafc", linewidth=1.8, alpha=0.85)
-    cell_fs = 7.0 if len(ranked_ids) >= 20 else (7.5 if len(ranked_ids) > 10 else 8.4)
+    cell_fs = 6.6 if len(ranked_ids) >= 26 else (7.0 if len(ranked_ids) >= 20 else (7.5 if len(ranked_ids) > 10 else 8.4))
     for r_idx in range(len(ranked_ids)):
         for c_idx in range(len(col_keys)):
             v = mat[r_idx, c_idx]
@@ -986,7 +999,7 @@ def build_consumer_pareto_chart(scorecard: Dict[str, Any], out_path: Path) -> Pa
                label="帕累托前沿 | Pareto Frontier (★)")
     )
     if has_traj_arrow and traj_src_lbl and traj_dst_lbl:
-        arr_col = "#00e5ff" if traj_dst_lbl == "v0.3" else "#38bdf8"
+        arr_col = "#00e5ff" if traj_dst_lbl in ("v0.3", "v0.4") else "#38bdf8"
         legend_handles.append(
             Line2D([0], [0], linestyle="-", color=arr_col, linewidth=1.6, marker=">",
                    markerfacecolor=arr_col, markeredgecolor=arr_col, markersize=5.8,
@@ -1250,13 +1263,15 @@ def build_consumer_html_report(
             return "worst"
         return ""
 
+    has_v04 = _has_v04_providers(providers)
     has_v03 = _has_v03_providers(providers)
+    focus_fam_html = "Laminar v0.4" if has_v04 else "Laminar v0.3"
     magpie_mtx = build_magpie_recommendation_matrix(sc, norm_res)
     traj_src_lbl, traj_dst_lbl, traj_pairs = _find_provider_version_trajectories(providers)
 
     def _fam_badge(p: Dict[str, Any]) -> str:
         fam = _provider_family(p)
-        col, _, tier = _provider_style(p, has_v03=has_v03)
+        col, _, tier = _provider_style(p, has_v03=has_v03, has_v04=has_v04)
         if tier == "hollow":
             bg, dash, extra = "transparent", "dashed", "opacity:0.78;"
         elif tier == "semi":
@@ -1452,7 +1467,7 @@ def build_consumer_html_report(
             gv = _finite_float(p.get(gk))
             dv = "" if gv is None else f" data-val='{gv:.4f}'"
             tds.append(f"<td{dv}>{_fmt(gv, dig)}</td>")
-        row_cls = "row-v03" if _provider_family(p).startswith("Laminar v0.3") else ""
+        row_cls = "row-v03" if _provider_family(p).startswith(focus_fam_html) else ""
         rank_rows.append(f"<tr class='{row_cls}'>" + "".join(tds) + "</tr>")
 
     # Per-Consumer Sections
@@ -1493,7 +1508,7 @@ def build_consumer_html_report(
                     cls = "" if _is_reference_provider(pid) else _cell_class(all_v, cur, lower_better=lb)
                     dv = "" if cur is None else f" data-val='{cur:.6f}'"
                     tds.append(f"<td class='{cls}'{dv}>{_fmt(cur, dig)}</td>")
-                row_cls = "row-v03" if _provider_family(p).startswith("Laminar v0.3") else ""
+                row_cls = "row-v03" if _provider_family(p).startswith(focus_fam_html) else ""
                 c_rows.append(f"<tr class='{row_cls}'>" + "".join(tds) + "</tr>")
             table_html = (
                 "<div class='tbl-wrap'><table class='data-table'><thead><tr>"
