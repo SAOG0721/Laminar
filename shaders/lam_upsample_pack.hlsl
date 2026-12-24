@@ -2,16 +2,17 @@
 #include "lam_common.hlsli"
 
 // ============================================================================
-// Shared Stage 6 (v0.3):
-//   - Zero-array 18x18 LDS-backed Full-Res Self-Guided Convex Upsampling
+// Shared Stage 6 (v0.3.1):
+//   - Zero-array 10x10 LDS-backed Full-Res Self-Guided Convex Upsampling
 //     with smooth-interior fast path (1 L0 bilinear fetch vs 9 on ~80% of pixels!)
 //     and bimodal candidate deduplication on motion boundaries
 //   - Top-4 distinct candidate 5-tap sharp color-weighted boundary separation
 //     with +/-2 coarse reach + globalMv fallback
 //   - Fast-exit L0 Sub-Pixel Gauss-Newton Polish + wide-uniform normal-flow sky rescue
 //   - Global-pan aware zero-lock relaxation + semi-transparent HUD rim tightening
-//   - Consumer-aware stationary/shimmer confidence calibration (0.86-0.98 on locked
-//     stationary/shimmer/UI while keeping disocclusions & contradictions in 0.0-0.25)
+//   - Lean output contract: emits dense FlowBackward (R16G16F) and archives
+//     internal L0 history (uiPersist, prevY) into ping-pong R8G8_UNORM histL0
+//     (eliminating Stage1_SnapshotHistL0 and external AuxMaskPacket!)
 // ============================================================================
 
 cbuffer UpsampleConstants : register(b0) {
@@ -41,7 +42,7 @@ Texture2D<float4>           g_currCoarseCol : register(t5);
 StructuredBuffer<FrameMeta> g_frameMeta     : register(t6);
 
 RWTexture2D<float2>         g_outFlowBwd    : register(u0);
-RWTexture2D<float4>         g_outAuxPacket  : register(u1);
+RWTexture2D<float2>         g_outHistL0     : register(u1); // .r = uiPersist, .g = prevY (next frame's prev2Y)
 
 groupshared float4 s_upCurrL0[10][10];
 
@@ -97,8 +98,8 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
 
     FrameMeta meta = g_frameMeta[0];
     if (meta.sceneCutFlag != 0u) {
-        g_outFlowBwd[uPos]   = float2(0.0f, 0.0f);
-        g_outAuxPacket[uPos] = float4(0.0f, 1.0f, 0.0f, 1.0f);
+        g_outFlowBwd[uPos] = float2(0.0f, 0.0f);
+        g_outHistL0[uPos]  = float2(0.0f, 0.0f);
         return;
     }
 
@@ -109,8 +110,9 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
 
     // Exact whole-frame duplicate lock (100% Dup_Zero_Lock on S4 on-twos/on-threes).
     if (g_frameMeta[2].sceneCutFlag != 0u) {
-        g_outFlowBwd[uPos]   = float2(0.0f, 0.0f);
-        g_outAuxPacket[uPos] = float4(1.0f, 0.0f, prevUi * 0.94f, 0.0f);
+        float prevY = g_prevL0.Load(int3(p, 0)).x;
+        g_outFlowBwd[uPos] = float2(0.0f, 0.0f);
+        g_outHistL0[uPos]  = float2(prevUi * 0.94f, prevY);
         return;
     }
 
@@ -491,7 +493,6 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     bool panRelax          = (panActive > 0.0f) && (prevUi < 0.35f);
     bool hasStaticEvidence = (!crispBgMatch) && ((coarsePhotoR > zeroRes + 0.010f) || (texMask > 0.35f && !isMonotonicDrift && !panRelax));
 
-    bool snappedZero = false;
     if (hasStaticEvidence && !isMonotonicDrift) {
         float relaxMul  = panRelax ? (1.0f - panActive) : 1.0f;
         float zeroBonus = (g_zeroBias * texMask + 0.025f * oscScore + 0.55f * effFlick * texMask) * relaxMul;
@@ -499,7 +500,6 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         float relGate   = (!panRelax && (effFlick > 0.008f || oscScore > 0.40f)) ? 0.32f : lerp(0.84f, 0.96f, panRelax ? panActive : 0.0f);
         if (zeroE < coarsePhotoR && (coarsePhotoR > relGate * zeroRes || coarsePhotoR > zeroRes + 0.010f)) {
             vOut = float2(0.0f, 0.0f);
-            snappedZero = true;
         }
     }
 
@@ -542,7 +542,6 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
                  && ((uiSemiTransEvidence && globalMag > 5.0f) || coarsePhotoR + 0.006f >= zeroRes * 0.78f || length(vOut) < 0.50f);
     if (lockedUi) {
         vOut = float2(0.0f, 0.0f);
-        snappedZero = true;
     }
 
     // Global-pan stall rescue for low-contrast & 1D-aperture moving non-UI pixels:
@@ -564,17 +563,10 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
                 }
             }
             if (rescueBetter || rescue1DTie) {
-                vOut           = globalMv;
-                finalPreSample = gSamp;
-                snappedZero    = false;
+                vOut = globalMv;
             }
         }
     }
-
-    // Reuse finalPreSample / prevSame (zero redundant full-res bilinear texture fetches!).
-    float2 finalPrevPos = float2(p) + vOut;
-    bool   finalOob     = snappedZero ? false : (!IsInsideBounds(finalPrevPos, float2(g_fullDims)));
-    float  finalErr     = snappedZero ? diff0 : ColorDiffYCoCg(currFeat.rgb, finalPreSample.rgb);
 
     // Note: macro-stationary high-flicker regime (flickerFloor > 0.020 && globalMag < 0.80) locks ALL
     // Halton period-2/period-3 shimmer frames cleanly; during camera pan, suppress wagon-wheel flickerLock
@@ -585,59 +577,11 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
                              || globalFlickerRegime;
     bool epsLock             = (length(vOut) < 0.020f);
     if (flickerLock || epsLock) {
-        vOut         = float2(0.0f, 0.0f);
-        finalPrevPos = float2(p);
-        finalOob     = false;
-        finalErr     = diff0;
+        vOut = float2(0.0f, 0.0f);
     }
 
-    bool  zeroLocked    = snappedZero || lockedUi || flickerLock || epsLock;
-    float fullPhotoConf = exp(-6.5f * finalErr);
-
-    float finalDisocc = finalOob ? 1.0f : saturate(coarseAux.g);
-    if (lockedUi || (flickerLock && coarseAux.g < 0.45f)) {
-        finalDisocc = 0.0f;
-    }
-
-    // Consumer-aware Confidence calibration (v0.3):
-    // - Cleanly locked stationary / stationary-shimmer / static UI pixels (low disocclusion, not on a
-    //   moving-object occlusion boundary) report high reliable confidence [0.86, 0.98] -> boosts DLSS NR
-    //   THFA & Tier 1 Confidence_Calibration_Corr!
-    // - Genuine disocclusions, OOB, and moving-object residual contradictions stay strictly low [0.0, 0.25]
-    //   -> preserves Oracle-GT-matching Ghost L1!
-    float baseMovingConf = saturate(pow(max(coarseAux.r, 1e-4f), 0.65f) * (0.40f + 0.60f * fullPhotoConf));
-    float disoccAtten    = 1.0f - 0.82f * smoothstep(0.28f, 0.68f, finalDisocc);
-    float finalConf      = baseMovingConf * disoccAtten;
-
-    bool movingOccBorder = nearBoundary && (bgMaxMag > 1.5f) && (!lockedUi);
-    if (lockedUi) {
-        finalConf = max(finalConf, lerp(0.90f, 0.98f, saturate(1.0f - diff0 * 6.0f)));
-    } else if (zeroLocked && !finalOob && coarseAux.g < 0.30f && !movingOccBorder) {
-        bool isStationaryOrShimmer = flickerLock || (oscScore > 0.30f) || globalFlickerRegime || (diff0 < 0.035f);
-        if (isStationaryOrShimmer) {
-            float statQual = saturate(1.0f - coarseAux.g * 2.5f)
-                           * (0.45f + 0.55f * exp(-2.2f * max(0.0f, diff0 - 0.015f)));
-            finalConf = max(finalConf, lerp(0.86f, 0.97f, statQual));
-        }
-    } else if (finalOob) {
-        finalConf *= 0.15f;
-    }
-    if (!zeroLocked) {
-        if (finalErr > 0.09f) {
-            finalConf *= exp(-6.0f * (finalErr - 0.09f));
-        }
-        if (oscScore > 0.45f) {
-            finalConf *= (1.0f - 0.35f * oscScore);
-        }
-    }
-
-    float reactive = saturate(max(finalErr * 3.5f, oscScore * 0.85f));
-    if (finalDisocc > 0.5f) {
-        reactive = max(reactive, finalDisocc * 0.85f);
-    }
-
-    g_outFlowBwd[uPos]   = SanitizeFlow(vOut);
-    g_outAuxPacket[uPos] = float4(saturate(finalConf), finalDisocc, uiPersist, reactive);
+    g_outFlowBwd[uPos] = SanitizeFlow(vOut);
+    g_outHistL0[uPos]  = float2(uiPersist, prevSame.x);
 }
 
 // ----------------------------------------------------------------------------

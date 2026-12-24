@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(Laminar VERSION 0.3.0 LANGUAGES CXX)
+project(Laminar VERSION 0.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -59,8 +59,7 @@ function(laminar_compile_cs SHADER_FILE ENTRY_POINT HEADER_NAME VAR_NAME)
     set(LAMINAR_GENERATED_HEADERS "${LAMINAR_GENERATED_HEADERS}" PARENT_SCOPE)
 endfunction()
 
-# Shared Stage 1: Feature Pyramid, L0 History Snapshot & 1-Frame SCD
-laminar_compile_cs("lam_feature_prep.hlsl"  "CS_SnapshotHistL0"          "cs_snapshot_hist_l0.h"        "g_cs_snapshot_hist_l0")
+# Shared Stage 1: Feature Pyramid & 1-Frame SCD
 laminar_compile_cs("lam_feature_prep.hlsl"  "CS_PrepL0"                  "cs_prep_l0.h"                 "g_cs_prep_l0")
 laminar_compile_cs("lam_feature_prep.hlsl"  "CS_DownsampleAntialiased"   "cs_downsample_aa.h"           "g_cs_downsample_aa")
 laminar_compile_cs("lam_feature_prep.hlsl"  "CS_ScdAccumulate"           "cs_scd_accumulate.h"          "g_cs_scd_accumulate")

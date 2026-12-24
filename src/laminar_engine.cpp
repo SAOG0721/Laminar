@@ -192,15 +192,16 @@ struct Engine::Impl {
     uint32_t                         scdLevel  = 0;
     std::array<uint32_t, kMaxLevels> levelW{};
     std::array<uint32_t, kMaxLevels> levelH{};
-    std::array<uint32_t, kMaxLevels> colorSlotCount{}; // 0 = L1 aliased into outAuxPacket; 2 or 3 otherwise
+    std::array<uint32_t, kMaxLevels> colorSlotCount{}; // 1 = L1 scratch on Fast/Bal; 2 or 3 ring otherwise
     bool                             hasCensusL1 = false;
 
     // Feature pyramid ring buffers (trimmed per preset/backend for <80 MB 1440p Balanced VRAM!).
     std::array<std::array<Tex2D, kMaxLevels>, kMaxColorSlots>  featColor;
     std::array<std::array<Tex2D, kMaxLevels>, kCensusRingSize> featCensus;
 
-    // Compact L0 history (.r = prevUi from outAuxPacket.b, .g = prev2Y from featColorL0[curC].r).
-    Tex2D histL0;
+    // Ping-pong compact L0 history (.r = uiPersist, .g = prevY -> next frame's prev2Y).
+    // Written directly by Stage6_UpsamplePack, eliminating Stage1_SnapshotHistL0 & outAuxPacket!
+    std::array<Tex2D, 2> histL0;
 
     // Solver intermediate buffers (L2..L_top, plus L1 only for Quality preset).
     // Backward runs AFTER forward, eliminating redundant flowBwdL2 & costBwdL2 allocations!
@@ -217,9 +218,8 @@ struct Engine::Impl {
     std::array<Tex2D, 2> propWeightL2;
     std::array<Tex2D, 2> propWeightL1; // Allocated ONLY when preset == Quality
 
-    // Final public output packet.
+    // Final public output packet (v0.3.1: dense FlowBackward + FlowForward + FrameMeta; no external AuxMask).
     Tex2D outFlowBackward;
-    Tex2D outAuxPacket;
     Tex2D outFlowForwardFull;
 
     // Metadata & SCD buffers (frameMetaBuf has 3 elements: [0]=curr, [1]=prev, [2]=dupInfo).
@@ -258,7 +258,7 @@ struct Engine::Impl {
         return static_cast<uint32_t>((frameIndex + colorSlotCount[L] - 1u) % colorSlotCount[L]);
     }
     uint32_t Prev2ColorSlot(uint32_t L) const {
-        return static_cast<uint32_t>((frameIndex + colorSlotCount[L] - 2u) % colorSlotCount[L]);
+        return static_cast<uint32_t>((frameIndex + 2u * colorSlotCount[L] - 2u) % colorSlotCount[L]);
     }
 
     void UnbindComputeResources() {
@@ -1300,12 +1300,12 @@ bool Engine::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, cons
     const bool isQuality = (config.preset == Preset::Quality);
 
     // Determine exact minimal color ring depth per level:
-    // - L0: always 2 slots (curr, prev); prev2 luma archived in compact R8G8 histL0!
-    // - L1: 0 slots (aliased into top-left of outAuxPacket!) for Fast/Balanced; 3 slots for Quality.
+    // - L0: always 2 slots (curr, prev); prev2 luma archived in ping-pong R8G8 histL0[2]!
+    // - L1: 1 dedicated scratch slot on Fast/Balanced (cleanly replacing v0.3.0 outAuxPacket alias); 3 slots on Quality.
     // - L2..L_top: 3 slots only where prev2 is actually read (DisPP L2..L_top, CpmLk L2 when !Quality); 2 otherwise.
     impl_->colorSlotCount.fill(0u);
     impl_->colorSlotCount[0] = 2u;
-    impl_->colorSlotCount[1] = isQuality ? 3u : 0u;
+    impl_->colorSlotCount[1] = isQuality ? 3u : 1u;
     for (uint32_t L = 2; L < impl_->numLevels; ++L) {
         bool needsPrev2 = (config.backend == Backend::DisPP)
                        || (config.backend == Backend::CpmLk && L == 2u && !isQuality);
@@ -1334,10 +1334,13 @@ bool Engine::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, cons
         }
     }
 
-    // Single compact R8G8_UNORM L0 history (.r = prevUi, .g = prev2Y) replaces 3rd L0 RGBA8 + 2x uiPersist!
-    if (!impl_->histL0.Create(device, impl_->levelW[0], impl_->levelH[0],
-                              DXGI_FORMAT_R8G8_UNORM, 0, impl_->vramBytes, impl_->lastError)) {
-        return false;
+    // Ping-pong compact R8G8_UNORM L0 history (.r = uiPersist, .g = prev2Y), written directly by
+    // Stage6_UpsamplePack (eliminating outAuxPacket and Stage1_SnapshotHistL0!).
+    for (uint32_t i = 0; i < 2u; ++i) {
+        if (!impl_->histL0[i].Create(device, impl_->levelW[0], impl_->levelH[0],
+                                     DXGI_FORMAT_R8G8_UNORM, 0, impl_->vramBytes, impl_->lastError)) {
+            return false;
+        }
     }
 
     // Allocate solver buffers on L2..L_top (and L1 only for Quality preset).
@@ -1370,14 +1373,11 @@ bool Engine::Initialize(ID3D11Device* device, ID3D11DeviceContext* context, cons
         }
     }
 
-    // Final public output packet.
+    // Final public output packet (FlowBackward + optional full-res FlowForward).
     const uint32_t outMisc = config.sharedOutputTextures
         ? (D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE)
         : 0u;
     if (!impl_->outFlowBackward.Create(device, impl_->levelW[0], impl_->levelH[0], DXGI_FORMAT_R16G16_FLOAT, outMisc, impl_->vramBytes, impl_->lastError)) {
-        return false;
-    }
-    if (!impl_->outAuxPacket.Create(device, impl_->levelW[0], impl_->levelH[0], DXGI_FORMAT_R8G8B8A8_UNORM, outMisc, impl_->vramBytes, impl_->lastError)) {
         return false;
     }
     if (config.outputFullResForward) {
@@ -1495,7 +1495,8 @@ void Engine::Shutdown() {
     for (auto& ring : impl_->featCensus) {
         for (auto& t : ring) t.Reset();
     }
-    impl_->histL0.Reset();
+    impl_->histL0[0].Reset();
+    impl_->histL0[1].Reset();
     for (uint32_t L = 0; L < kMaxLevels; ++L) {
         impl_->flowPing[L].Reset();
         impl_->flowPong[L].Reset();
@@ -1511,7 +1512,6 @@ void Engine::Shutdown() {
     impl_->propWeightL1[0].Reset();
     impl_->propWeightL1[1].Reset();
     impl_->outFlowBackward.Reset();
-    impl_->outAuxPacket.Reset();
     impl_->outFlowForwardFull.Reset();
 
     impl_->scdAccumUav.Reset();
@@ -1550,8 +1550,8 @@ void Engine::ResetHistory() {
 
     if (impl_->initialized && impl_->ctx) {
         const float zeroF[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->histL0.uav.Get(), zeroF);
-        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->outAuxPacket.uav.Get(), zeroF);
+        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->histL0[0].uav.Get(), zeroF);
+        impl_->ctx->ClearUnorderedAccessViewFloat(impl_->histL0[1].uav.Get(), zeroF);
         impl_->ctx->ClearUnorderedAccessViewFloat(impl_->flowFwdL2.uav.Get(), zeroF);
         impl_->ctx->ClearUnorderedAccessViewFloat(impl_->flowPong[2].uav.Get(), zeroF);
         impl_->ctx->ClearUnorderedAccessViewFloat(impl_->auxL2.uav.Get(), zeroF);
@@ -1593,26 +1593,11 @@ bool Engine::Execute(const FrameInput& input) {
     const uint32_t curC0  = impl_->CurColorSlot(0u);
     const uint32_t prevC0 = impl_->PrevColorSlot(0u);
 
+    const uint32_t curHist  = static_cast<uint32_t>(impl_->frameIndex % 2u);
+    const uint32_t prevHist = static_cast<uint32_t>((impl_->frameIndex + 1u) % 2u);
+
     const uint32_t curCen  = static_cast<uint32_t>(impl_->frameIndex % kCensusRingSize);
     const uint32_t prevCen = static_cast<uint32_t>((impl_->frameIndex + 1u) % kCensusRingSize);
-
-    // ------------------------------------------------------------------------
-    // Stage 1.0: Snapshot L0 History (archives outAuxPacket.b & prev2Y BEFORE
-    // outAuxPacket is aliased as L1 scratch or featColorL0[curC0] is overwritten!)
-    // ------------------------------------------------------------------------
-    if (impl_->hasPrev) {
-        CBPrep cb{};
-        cb.dstDims[0] = impl_->levelW[0];
-        cb.dstDims[1] = impl_->levelH[0];
-        cb.hasPrev2   = impl_->hasPrev2 ? 1u : 0u;
-        impl_->UpdateCB(cb);
-
-        impl_->DispatchCS(impl_->shaders.snapshotHistL0.Get(),
-                          DivUp(impl_->levelW[0], 16u), DivUp(impl_->levelH[0], 16u),
-                          {impl_->outAuxPacket.srv.Get(), impl_->featColor[curC0][0].srv.Get()},
-                          {impl_->histL0.uav.Get()},
-                          "Stage1_SnapshotHistL0");
-    }
 
     // ------------------------------------------------------------------------
     // Stage 1: Shared Feature Pyramid (L0 + anti-aliased L1..L_top) & SCD
@@ -1639,38 +1624,22 @@ bool Engine::Execute(const FrameInput& input) {
                           "Stage1_PrepL0");
     }
 
-    const bool aliasL1InOutAux = (impl_->colorSlotCount[1] == 0u);
     for (uint32_t L = 1; L < impl_->numLevels; ++L) {
-        const bool srcIsAliasedL1 = (L == 2u && aliasL1InOutAux);
-        const bool dstIsAliasedL1 = (L == 1u && aliasL1InOutAux);
-        const bool writeCen       = (L >= 2u) || impl_->hasCensusL1;
+        const bool     writeCen = (L >= 2u) || impl_->hasCensusL1;
+        const uint32_t srcSlot  = impl_->CurColorSlot(L - 1u);
+        const uint32_t dstSlot  = impl_->CurColorSlot(L);
 
-        ID3D11ShaderResourceView* srcSrv = nullptr;
-        uint32_t srcTexW = impl_->levelW[L - 1u];
-        uint32_t srcTexH = impl_->levelH[L - 1u];
-        if (srcIsAliasedL1) {
-            srcSrv  = impl_->outAuxPacket.srv.Get();
-            srcTexW = impl_->levelW[0];
-            srcTexH = impl_->levelH[0];
-        } else {
-            const uint32_t srcSlot = impl_->CurColorSlot(L - 1u);
-            srcSrv = impl_->featColor[srcSlot][L - 1u].srv.Get();
-        }
-
-        ID3D11UnorderedAccessView* dstColUav = dstIsAliasedL1
-            ? impl_->outAuxPacket.uav.Get()
-            : impl_->featColor[impl_->CurColorSlot(L)][L].uav.Get();
-        ID3D11UnorderedAccessView* dstCenUav = writeCen
-            ? impl_->featCensus[curCen][L].uav.Get()
-            : nullptr;
+        ID3D11ShaderResourceView*  srcSrv    = impl_->featColor[srcSlot][L - 1u].srv.Get();
+        ID3D11UnorderedAccessView* dstColUav = impl_->featColor[dstSlot][L].uav.Get();
+        ID3D11UnorderedAccessView* dstCenUav = writeCen ? impl_->featCensus[curCen][L].uav.Get() : nullptr;
 
         CBPrep cb{};
         cb.dstDims[0]       = impl_->levelW[L];
         cb.dstDims[1]       = impl_->levelH[L];
         cb.srcDims[0]       = impl_->levelW[L - 1u];
         cb.srcDims[1]       = impl_->levelH[L - 1u];
-        cb.invSrcTexDims[0] = 1.0f / float(srcTexW);
-        cb.invSrcTexDims[1] = 1.0f / float(srcTexH);
+        cb.invSrcTexDims[0] = 1.0f / float(impl_->levelW[L - 1u]);
+        cb.invSrcTexDims[1] = 1.0f / float(impl_->levelH[L - 1u]);
         cb.writeCensus      = writeCen ? 1u : 0u;
         impl_->UpdateCB(cb);
 
@@ -1709,7 +1678,7 @@ bool Engine::Execute(const FrameInput& input) {
                               {impl_->featColor[curCS][sl].srv.Get(), impl_->featCensus[curCen][sl].srv.Get(),
                                impl_->featColor[prevCS][sl].srv.Get(), impl_->featCensus[prevCen][sl].srv.Get(),
                                impl_->featColor[curC0][0].srv.Get(), impl_->featColor[prevC0][0].srv.Get(),
-                               impl_->histL0.srv.Get(), impl_->frameMetaSrv.Get()},
+                               impl_->histL0[prevHist].srv.Get(), impl_->frameMetaSrv.Get()},
                               {impl_->scdAccumUav.Get()},
                               "Stage1_ScdAccum");
         }
@@ -1777,13 +1746,13 @@ bool Engine::Execute(const FrameInput& input) {
                           DivUp(impl_->levelW[0], 8u), DivUp(impl_->levelH[0], 8u),
                           {impl_->featColor[curC0][0].srv.Get(),
                            impl_->featColor[prevC0][0].srv.Get(),
-                           impl_->histL0.srv.Get(),
+                           impl_->histL0[prevHist].srv.Get(),
                            finestFlowSrv,
                            finestAuxSrv,
                            impl_->featColor[coarseColSlot][finestLevel].srv.Get(),
                            impl_->frameMetaSrv.Get()},
                           {impl_->outFlowBackward.uav.Get(),
-                           impl_->outAuxPacket.uav.Get()},
+                           impl_->histL0[curHist].uav.Get()},
                           "Stage6_UpsamplePack_L0");
 
         if (impl_->cfg.outputFullResForward) {
@@ -1841,8 +1810,6 @@ MotionPacketView Engine::GetOutputView() const {
         view.flowForwardWidth   = impl_->flowFwdL2.width;
         view.flowForwardHeight  = impl_->flowFwdL2.height;
     }
-    view.auxMaskTexture    = impl_->outAuxPacket.tex.Get();
-    view.auxMaskSrv        = impl_->outAuxPacket.srv.Get();
     view.frameMetaBuffer   = impl_->frameMetaBuf.Get();
     view.frameMetaSrv      = impl_->frameMetaSrv.Get();
     view.vramTexturesBytes = impl_->vramBytes;

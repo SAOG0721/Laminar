@@ -24,11 +24,11 @@ namespace {
 
 struct CliOptions {
     bool              benchMode   = false;
+    bool              showVersion = false;
     laminar::Backend  backend     = laminar::Backend::CpmLk;
     laminar::Preset   preset      = laminar::Preset::Balanced;
     std::string       inputDir;
     std::string       outputPath;
-    bool              dumpAux     = false;
     bool              dumpForward = false;
     uint32_t          width       = 1920;
     uint32_t          height      = 1080;
@@ -38,13 +38,16 @@ struct CliOptions {
 
 void PrintUsage() {
     std::cout
-        << "Project Laminar CLI (Pure D3D11 Compute Shader Optical Flow)\n\n"
+        << "Project Laminar v" << laminar::kVersionString
+        << " CLI (Pure D3D11 Compute Shader Optical Flow)\n\n"
         << "Mode 1 - Sequence Evaluation:\n"
         << "  laminar_cli.exe --backend <dis_pp|cpm|cpm_lk> --preset <fast|balanced|quality>\n"
-        << "                  --input <dir_of_pngs> --output <out_dir> [--dump-aux] [--dump-forward]\n\n"
+        << "                  --input <dir_of_pngs> --output <out_dir> [--dump-forward]\n\n"
         << "Mode 2 - Pure GPU Perf Benchmark:\n"
         << "  laminar_cli.exe --bench --backend <dis_pp|cpm|cpm_lk> --preset <fast|balanced|quality>\n"
-        << "                  --width <W> --height <H> --warmup <N> --iters <M> --output <timing.json>\n";
+        << "                  --width <W> --height <H> --warmup <N> --iters <M> --output <timing.json>\n\n"
+        << "Misc:\n"
+        << "  laminar_cli.exe --version\n";
 }
 
 bool ParseBackend(const std::string& s, laminar::Backend& out) {
@@ -92,10 +95,11 @@ bool ParseArgs(int argc, char** argv, CliOptions& opt) {
         if (a == "--help" || a == "-h") {
             PrintUsage();
             return false;
+        } else if (a == "--version" || a == "-v") {
+            opt.showVersion = true;
+            return true;
         } else if (a == "--bench") {
             opt.benchMode = true;
-        } else if (a == "--dump-aux") {
-            opt.dumpAux = true;
         } else if (a == "--dump-forward") {
             opt.dumpForward = true;
         } else if (a == "--backend") {
@@ -223,6 +227,7 @@ bool WriteTimingJson(const fs::path& jsonPath,
 
     ofs << std::fixed << std::setprecision(4);
     ofs << "{\n"
+        << "  \"version\": \"" << laminar::kVersionString << "\",\n"
         << "  \"backend\": \"" << laminar::BackendToString(backend) << "\",\n"
         << "  \"preset\": \"" << laminar::PresetToString(preset) << "\",\n"
         << "  \"gpu_name\": \"" << laminar::io::JsonEscape(gpuName) << "\",\n"
@@ -347,7 +352,7 @@ int RunSequenceMode(const CliOptions& opt) {
             return 1;
         }
 
-        // Frame 0 initializes temporal history; frames 1..N-1 emit flow + aux outputs.
+        // Frame 0 initializes temporal history; frames 1..N-1 emit flow + meta outputs.
         if (i >= 1) {
             auto view = engine.GetOutputView();
 
@@ -375,22 +380,9 @@ int RunSequenceMode(const CliOptions& opt) {
                 }
             }
 
-            if (opt.dumpAux) {
-                laminar::io::ImageRgba8 auxImg;
-                if (!laminar::io::ReadbackRgba8(dev.Get(), ctx.Get(), view.auxMaskTexture, auxImg, err)) {
-                    std::cerr << "ReadbackAux failed: " << err << "\n";
-                    return 1;
-                }
-                fs::path auxPath = outDir / ("aux_" + Format4(i) + ".png");
-                if (!laminar::io::SavePngRgba8(auxPath, auxImg.width, auxImg.height, auxImg.pixels.data(), err)) {
-                    std::cerr << err << "\n";
-                    return 1;
-                }
-
-                laminar::FrameMeta meta{};
-                engine.ReadBackFrameMeta(meta);
-                metaRecords.push_back({i, meta});
-            }
+            laminar::FrameMeta meta{};
+            engine.ReadBackFrameMeta(meta);
+            metaRecords.push_back({i, meta});
         }
     }
 
@@ -400,7 +392,7 @@ int RunSequenceMode(const CliOptions& opt) {
         allTimings.push_back(std::move(flushed[i]));
     }
 
-    if (opt.dumpAux) {
+    {
         std::ofstream mfs(outDir / "meta.json");
         mfs << std::fixed << std::setprecision(5);
         mfs << "[\n";
@@ -585,6 +577,10 @@ int main(int argc, char** argv) {
     CliOptions opt{};
     if (!ParseArgs(argc, argv, opt)) {
         return 1;
+    }
+    if (opt.showVersion) {
+        std::cout << "Laminar " << laminar::kVersionString << "\n";
+        return 0;
     }
     return opt.benchMode ? RunBenchMode(opt) : RunSequenceMode(opt);
 }

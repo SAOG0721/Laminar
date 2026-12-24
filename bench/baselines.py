@@ -367,6 +367,7 @@ class ExternalCliRunner(BaseFlowRunner):
     """
 
     supports_gpu_bench: bool = True
+    _DUMP_AUX_SUPPORT_CACHE: Dict[str, bool] = {}
 
     def __init__(
         self,
@@ -374,7 +375,7 @@ class ExternalCliRunner(BaseFlowRunner):
         cli_path: str | Path,
         preset: Optional[str] = None,
         method_name: Optional[str] = None,
-        dump_aux: bool = True,
+        dump_aux: Optional[bool] = None,
         dump_forward: bool = False,
     ):
         self.backend = backend
@@ -390,6 +391,31 @@ class ExternalCliRunner(BaseFlowRunner):
         if self.cli_path.suffix.lower() == ".py":
             return [sys.executable, str(self.cli_path)]
         return [str(self.cli_path)]
+
+    def _cli_supports_dump_aux(self) -> bool:
+        """Probe CLI --help once (cached by resolved path + mtime) so v0.3.1+ lean CLIs never receive --dump-aux."""
+        resolved = self.cli_path.resolve()
+        try:
+            st = resolved.stat()
+            cache_key = f"{resolved}|{st.st_mtime_ns}|{st.st_size}"
+        except OSError:
+            cache_key = str(resolved)
+        cached = self._DUMP_AUX_SUPPORT_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+        try:
+            proc = subprocess.run(
+                self._base_command() + ["--help"],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            help_text = (proc.stdout or "") + "\n" + (proc.stderr or "")
+            supported = "--dump-aux" in help_text
+        except Exception:
+            supported = False
+        self._DUMP_AUX_SUPPORT_CACHE[cache_key] = supported
+        return supported
 
     @staticmethod
     def _find_indexed_files(out_dir: Path, prefix: str, ext: str, expected_count: int) -> List[Optional[Path]]:
@@ -452,7 +478,8 @@ class ExternalCliRunner(BaseFlowRunner):
             if self.preset is not None:
                 cmd += ["--preset", self.preset]
             cmd += ["--input", str(input_dir), "--output", str(out_dir)]
-            if self.dump_aux:
+            use_dump_aux = self.dump_aux if self.dump_aux is not None else self._cli_supports_dump_aux()
+            if use_dump_aux:
                 cmd.append("--dump-aux")
             if self.dump_forward:
                 cmd.append("--dump-forward")
@@ -560,7 +587,12 @@ class ExternalCliRunner(BaseFlowRunner):
 
 
 class LaminarRunner(ExternalCliRunner):
-    """Runner invoking laminar_cli.exe (v0.1, v0.2, or v0.3) for any (backend, preset) combination."""
+    """Runner invoking laminar_cli.exe (v0.1, v0.2, v0.3.0, or v0.3.1+) for any (backend, preset) combination.
+
+    v0.3.1 removed external AuxMaskPacket and `--dump-aux` (always emitting meta.json);
+    when `dump_aux=None` (default), `--dump-aux` support is auto-detected from `--help` so
+    historical v0.1/v0.2/v0.3.0 binaries and v0.3.1+ binaries both work seamlessly.
+    """
 
     VALID_BACKENDS = ("dis_pp", "cpm", "cpm_lk")
     VALID_PRESETS = ("fast", "balanced", "quality")
@@ -571,7 +603,7 @@ class LaminarRunner(ExternalCliRunner):
         preset: str = "balanced",
         cli_path: str | Path = DEFAULT_LAMINAR_CLI,
         method_name: Optional[str] = None,
-        dump_aux: bool = True,
+        dump_aux: Optional[bool] = None,
         dump_forward: bool = True,
     ):
         if backend not in self.VALID_BACKENDS:

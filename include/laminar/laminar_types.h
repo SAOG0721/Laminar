@@ -6,7 +6,17 @@
 #include <string>
 #include <vector>
 
+#define LAMINAR_VERSION_MAJOR 0
+#define LAMINAR_VERSION_MINOR 3
+#define LAMINAR_VERSION_PATCH 1
+#define LAMINAR_VERSION_STRING "0.3.1"
+
 namespace laminar {
+
+inline constexpr uint32_t    kVersionMajor  = LAMINAR_VERSION_MAJOR;
+inline constexpr uint32_t    kVersionMinor  = LAMINAR_VERSION_MINOR;
+inline constexpr uint32_t    kVersionPatch  = LAMINAR_VERSION_PATCH;
+inline constexpr const char* kVersionString = LAMINAR_VERSION_STRING;
 
 // Solver backend variant.
 enum class Backend : uint32_t {
@@ -36,7 +46,7 @@ struct Config {
     Backend  backend = Backend::CpmLk;
     Preset   preset  = Preset::Balanced;
 
-    // Optional: create FlowBackward and AuxMaskPacket with D3D11_RESOURCE_MISC_SHARED_NTHANDLE
+    // Optional: create FlowBackward (and optional full-res FlowForward) with D3D11_RESOURCE_MISC_SHARED_NTHANDLE
     // so downstream D3D12 or cross-device consumers (e.g. Magpie) can open them zero-copy.
     bool sharedOutputTextures = false;
 
@@ -73,9 +83,13 @@ struct FrameMeta {
 //   Example: an object shifting RIGHT by +5 px from Prev to Curr yields mv.x = -5.0.
 // - flowForward (DXGI_FORMAT_R16G16_FLOAT, full res if outputFullResForward else L2):
 //   PreviousToCurrent in SourcePixels: Prev(x, y) ~= Curr(x + fwd.x, y + fwd.y).
-// - auxMaskPacket (DXGI_FORMAT_R8G8B8A8_UNORM, full resolution):
-//   R = Confidence (0..1), G = DisocclusionMask (0..1),
-//   B = StaticUIMask (0..1), A = ReactiveResidual (0..1).
+// - frameMetaBuffer (StructuredBuffer<FrameMeta>):
+//   Element [0] holds sceneCutFlag, scdScore, globalMvX/Y, and flickerFloor.
+//
+// Note (v0.3.1): Laminar does NOT emit an external per-pixel AuxMask/Confidence texture.
+// Downstream consumers requiring a constant confidence surface (e.g. Magpie R8_UNORM for
+// DLSS NR) should clear an RTV to 1.0 on valid frames and 0.0 on first/reset frames
+// (matching NVOF/AMDOF and avoiding D3D11 R8_UNORM typed UAV store issues).
 struct MotionPacketView {
     ID3D11Texture2D*          flowBackwardTexture  = nullptr;
     ID3D11ShaderResourceView* flowBackwardSrv      = nullptr;
@@ -84,9 +98,6 @@ struct MotionPacketView {
     ID3D11ShaderResourceView* flowForwardSrv       = nullptr;
     uint32_t                  flowForwardWidth     = 0;
     uint32_t                  flowForwardHeight    = 0;
-
-    ID3D11Texture2D*          auxMaskTexture       = nullptr;
-    ID3D11ShaderResourceView* auxMaskSrv           = nullptr;
 
     ID3D11Buffer*             frameMetaBuffer      = nullptr;
     ID3D11ShaderResourceView* frameMetaSrv         = nullptr;

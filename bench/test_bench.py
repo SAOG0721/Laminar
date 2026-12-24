@@ -1252,3 +1252,94 @@ def test_consumer_report_22_providers_magpie_matrix(tmp_path: Path) -> None:
     assert "NaN" not in html_body_no_b64 and "NaN" not in md_text
 
 
+def test_laminar_v031_lean_cli_no_dump_aux_or_aux_files(tmp_path: Path) -> None:
+    """Verify LaminarRunner & run_benchmark work cleanly with v0.3.1 CLI (no --dump-aux, no aux_*.png)."""
+    mock_v031 = tmp_path / "mock_laminar_v031.py"
+    mock_v031.write_text(r'''
+import argparse, json, struct
+from pathlib import Path
+import cv2, numpy as np
+
+def write_flo(path: Path, flow: np.ndarray) -> None:
+    h, w, _ = flow.shape
+    with path.open("wb") as f:
+        f.write(b"PIEH")
+        f.write(struct.pack("<ii", w, h))
+        f.write(np.ascontiguousarray(flow, dtype=np.float32).tobytes())
+
+p = argparse.ArgumentParser(description="Project Laminar v0.3.1 Lean CLI")
+p.add_argument("--bench", action="store_true")
+p.add_argument("--backend", required=True)
+p.add_argument("--preset", default="balanced")
+p.add_argument("--input", default=None)
+p.add_argument("--output", required=True)
+p.add_argument("--dump-forward", action="store_true")
+p.add_argument("--width", type=int, default=1920)
+p.add_argument("--height", type=int, default=1080)
+p.add_argument("--warmup", type=int, default=2)
+p.add_argument("--iters", type=int, default=5)
+args = p.parse_args()
+
+scale = (args.width * args.height) / float(1920 * 1080)
+base_ms = 0.58 * max(scale, 0.25)
+vram_mb = 40.0 * max(scale, 0.25)
+if args.bench:
+    out_p = Path(args.output)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps({
+        "version": "0.3.1", "backend": args.backend, "preset": args.preset,
+        "gpu_name": "RTX 5070 Ti (Mock)", "width": args.width, "height": args.height,
+        "frames_processed": args.iters, "vram_textures_mb": round(vram_mb, 2),
+        "total_ms_mean": round(base_ms, 4), "total_ms_p50": round(base_ms, 4), "total_ms_p95": round(base_ms + 0.04, 4),
+    }), encoding="utf-8")
+else:
+    in_dir, out_dir = Path(args.input), Path(args.output)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    frames = sorted(in_dir.glob("*.png"))
+    img0 = cv2.imread(str(frames[0]), cv2.IMREAD_COLOR)
+    h, w = img0.shape[:2]
+    meta = []
+    for idx in range(1, len(frames)):
+        flow = np.zeros((h, w, 2), dtype=np.float32)
+        flow[..., 0] = -5.0
+        write_flo(out_dir / f"flow_bwd_{idx:04d}.flo", flow)
+        if args.dump_forward:
+            write_flo(out_dir / f"flow_fwd_{idx:04d}.flo", -flow)
+        meta.append({"frame": idx, "scene_cut": 0, "scd_score": 0.03, "global_mv_x": -5.0, "global_mv_y": 0.0, "flicker_floor": 0.0015})
+    (out_dir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+    (out_dir / "timing.json").write_text(json.dumps({
+        "version": "0.3.1", "backend": args.backend, "preset": args.preset,
+        "gpu_name": "RTX 5070 Ti (Mock)", "width": w, "height": h, "frames_processed": len(frames) - 1,
+        "vram_textures_mb": round(vram_mb, 2),
+        "total_ms_mean": round(base_ms, 4), "total_ms_p50": round(base_ms, 4), "total_ms_p95": round(base_ms + 0.04, 4),
+    }), encoding="utf-8")
+'''.strip() + "\n", encoding="utf-8")
+
+    data_dir = tmp_path / "data_v031"
+    generate_datasets.generate_all_suites(out_root=data_dir, width=320, height=180, num_frames=4, seed=2026)
+
+    runner = baselines.LaminarRunner(backend="dis_pp", preset="balanced", cli_path=mock_v031)
+    assert runner._cli_supports_dump_aux() is False
+
+    out_dir = tmp_path / "out_v031"
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        sc = run_bench.run_benchmark(
+            data_root=data_dir,
+            methods=["zero", "laminar_v03_dis_pp_balanced"],
+            cli_path=mock_v031,
+            out_dir=out_dir,
+            with_gpu_perf=True,
+            gpu_warmup=1,
+            gpu_iters=3,
+        )
+    assert [str(w.message) for w in caught] == []
+    m_v031 = sc["methods"]["laminar_v03_dis_pp_balanced"]
+    assert m_v031["overall"]["mean_epe"] is not None
+    assert "confidence_calibration_corr" not in m_v031["suites"]["S0_subpixel_multispeed"]
+    assert m_v031["suites"]["S3_thin_occluder_disocc"]["disocc_source"] == "fb_consistency"
+    assert (out_dir / "summary.md").exists()
+    assert (out_dir / "report.html").exists()
+
+
+

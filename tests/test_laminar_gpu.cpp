@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: MPL-2.0
-// Real GPU self-verification tests for Project Laminar:
+// Real GPU self-verification tests for Project Laminar (v0.3.1):
 // 1. Authoritative sign convention (+5 px right shift -> mv.x ~= -5.0, mv.y ~= 0.0)
-//    and real non-constant Confidence across ALL 3 backends (dis_pp, cpm, cpm_lk).
+//    and lean v0.3.1 MotionPacketView contract (no external auxMask) across ALL 3 backends.
 // 2. Static identical frame + slight noise -> near-exact (0, 0) zero-motion lock.
 // 3. Scene cut 1-frame instantaneous reset (sceneCutFlag=1 on cut, 0 on next frame).
 // 4. .flo & RGBA8 PNG WIC channel-order roundtrip check.
+// 5. Sub-pixel, odd-dim Quality, flat cel propagation, shimmer stability, HUD lock, VRAM & determinism.
 
 #include "laminar/laminar_engine.h"
 #include "cli/io_utils.h"
@@ -12,12 +13,23 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <iostream>
 #include <numeric>
 #include <string>
 #include <vector>
 #include <wrl/client.h>
+
+// Compile-time v0.3.1 API contract checks: auxMaskTexture / auxMaskSrv must NOT exist on MotionPacketView.
+template <typename T>
+concept HasAuxMaskTexture = requires(const T& v) { v.auxMaskTexture; };
+template <typename T>
+concept HasAuxMaskSrv = requires(const T& v) { v.auxMaskSrv; };
+static_assert(!HasAuxMaskTexture<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskTexture");
+static_assert(!HasAuxMaskSrv<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskSrv");
+static_assert(laminar::kVersionMajor == 0u && laminar::kVersionMinor == 3u && laminar::kVersionPatch == 1u,
+              "Expected Laminar v0.3.1 version constants");
 
 using Microsoft::WRL::ComPtr;
 
@@ -104,7 +116,7 @@ void GenerateTexturedFrame(uint32_t w, uint32_t h, float shiftX, float shiftY,
     }
 }
 
-bool TestBackendSignAndConfidence(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::Backend backend) {
+bool TestBackendSignAndLeanPacket(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::Backend backend) {
     const uint32_t W = 512;
     const uint32_t H = 288;
 
@@ -146,19 +158,35 @@ bool TestBackendSignAndConfidence(ID3D11Device* dev, ID3D11DeviceContext* ctx, l
     if (!engine.Execute(inp)) return false;
 
     auto view = engine.GetOutputView();
+    if (!view.flowBackwardTexture || !view.flowBackwardSrv ||
+        !view.flowForwardTexture  || !view.flowForwardSrv ||
+        !view.frameMetaBuffer     || !view.frameMetaSrv ||
+        view.flowForwardWidth != W || view.flowForwardHeight != H) {
+        std::cerr << "[FAIL] Invalid lean MotionPacketView handles for " << laminar::BackendToString(backend) << "\n";
+        return false;
+    }
+
     laminar::io::FlowImage bwd, fwd;
-    laminar::io::ImageRgba8 aux;
+    laminar::FrameMeta meta{};
     if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err) ||
         !laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowForwardTexture, fwd, err) ||
-        !laminar::io::ReadbackRgba8(dev, ctx, view.auxMaskTexture, aux, err)) {
+        !engine.ReadBackFrameMeta(meta)) {
         std::cerr << "[FAIL] Readback: " << err << "\n";
         return false;
+    }
+
+    // Check zero NaN/Inf across the entire frame for both FlowBackward and FlowForward.
+    size_t nanCount = 0;
+    const size_t totalPix = static_cast<size_t>(W) * H;
+    for (size_t i = 0; i < totalPix * 2u; ++i) {
+        if (!std::isfinite(bwd.data[i]) || !std::isfinite(fwd.data[i])) {
+            nanCount++;
+        }
     }
 
     // Measure interior textured ROI (avoiding 32px border disocclusion band and y<48 flat sky).
     double sumVx = 0.0, sumVy = 0.0, sumEpe = 0.0, sumFwdX = 0.0;
     size_t count = 0;
-    size_t nanCount = 0;
 
     for (uint32_t y = 64; y < H - 32; ++y) {
         for (uint32_t x = 48; x < W - 48; ++x) {
@@ -167,7 +195,6 @@ bool TestBackendSignAndConfidence(ID3D11Device* dev, ID3D11DeviceContext* ctx, l
             const float vy = bwd.data[i + 1];
             const float fx = fwd.data[i + 0];
             if (!std::isfinite(vx) || !std::isfinite(vy) || !std::isfinite(fx)) {
-                nanCount++;
                 continue;
             }
             sumVx += vx;
@@ -183,38 +210,24 @@ bool TestBackendSignAndConfidence(ID3D11Device* dev, ID3D11DeviceContext* ctx, l
     const double meanEpe  = sumEpe / double(count);
     const double meanFwdX = sumFwdX / double(count);
 
-    // Verify Confidence (R channel of AuxMaskPacket) is genuinely non-constant!
-    double sumConf = 0.0, sumConfSq = 0.0;
-    uint8_t minConf = 255, maxConf = 0;
-    const size_t totalPix = static_cast<size_t>(W) * H;
-    for (size_t i = 0; i < totalPix; ++i) {
-        uint8_t c = aux.pixels[i * 4u + 0u];
-        minConf = std::min(minConf, c);
-        maxConf = std::max(maxConf, c);
-        double cf = double(c) / 255.0;
-        sumConf += cf;
-        sumConfSq += cf * cf;
-    }
-    const double meanConf = sumConf / double(totalPix);
-    const double stdConf  = std::sqrt(std::max(0.0, sumConfSq / double(totalPix) - meanConf * meanConf));
-
-    std::cout << "[TEST Shift +5px] backend=" << laminar::BackendToString(backend)
+    std::cout << "[TEST Shift +5px & Lean Packet] backend=" << laminar::BackendToString(backend)
               << " mean_bwd=(" << meanVx << ", " << meanVy << ")"
               << " EPE=" << meanEpe
               << " mean_fwd_x=" << meanFwdX
-              << " conf_mean=" << meanConf << " conf_std=" << stdConf
-              << " conf_range=[" << int(minConf) << "," << int(maxConf) << "]\n";
+              << " globalMv=(" << meta.globalMvX << "," << meta.globalMvY << ")"
+              << " nans=" << nanCount << "\n";
 
     bool ok = (nanCount == 0)
            && (std::abs(meanVx - (-5.0)) < 0.25)
            && (std::abs(meanVy) < 0.20)
            && (meanEpe < 0.30)
            && (std::abs(meanFwdX - 5.0) < 0.45)
-           && (stdConf > 0.05)
-           && (maxConf - minConf > 60);
+           && (meta.sceneCutFlag == 0u)
+           && std::isfinite(meta.globalMvX) && std::isfinite(meta.globalMvY)
+           && (std::abs(meta.globalMvX - (-5.0f)) < 0.65f);
 
     if (!ok) {
-        std::cerr << "[FAIL] Shift/Confidence check failed for " << laminar::BackendToString(backend) << "\n";
+        std::cerr << "[FAIL] Shift/LeanPacket check failed for " << laminar::BackendToString(backend) << "\n";
     }
     return ok;
 }
@@ -507,12 +520,10 @@ bool TestFlatInteriorPropagation(ID3D11Device* dev, ID3D11DeviceContext* ctx, la
 
     auto view = engine.GetOutputView();
     laminar::io::FlowImage bwd;
-    laminar::io::ImageRgba8 aux;
-    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err) ||
-        !laminar::io::ReadbackRgba8(dev, ctx, view.auxMaskTexture, aux, err)) return false;
+    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err)) return false;
 
     // Inspect flat interior of the moving cel box at frame 3 (x in [120+24+8, 120+24+44], y in [88, 124]).
-    double sumVx = 0.0, sumEpe = 0.0, sumUi = 0.0;
+    double sumVx = 0.0, sumEpe = 0.0;
     size_t count = 0;
     for (uint32_t y = 88; y < 124; ++y) {
         for (uint32_t x = 152; x < 188; ++x) {
@@ -521,13 +532,11 @@ bool TestFlatInteriorPropagation(ID3D11Device* dev, ID3D11DeviceContext* ctx, la
             float vy = bwd.data[i * 2 + 1];
             sumVx  += vx;
             sumEpe += std::hypot(vx - (-8.0f), vy);
-            sumUi  += double(aux.pixels[i * 4 + 2]) / 255.0; // B = StaticUIMask
             count++;
         }
     }
     const double meanVx  = sumVx / double(count);
     const double meanEpe = sumEpe / double(count);
-    const double meanUi  = sumUi / double(count);
 
     // Follow immediately with an exact duplicate frame -> must lock 100.0% to exact (0,0)!
     std::vector<uint8_t> dupRgba;
@@ -549,8 +558,8 @@ bool TestFlatInteriorPropagation(ID3D11Device* dev, ID3D11DeviceContext* ctx, la
 
     std::cout << "[TEST Flat Cel Interior (+8px) & Dup] backend=" << laminar::BackendToString(backend)
               << " interior_vx=" << meanVx << " EPE=" << meanEpe
-              << " ui_mask=" << meanUi << " dup_zero_lock=" << dupZeroPct << "%\n";
-    return (meanEpe < 1.50) && (meanUi < 0.15) && (dupZeroPct >= 99.99);
+              << " dup_zero_lock=" << dupZeroPct << "%\n";
+    return (meanEpe < 1.50) && (dupZeroPct >= 99.99);
 }
 
 // v0.2 unit test: Sub-pixel +0.50 px shift precision across all 3 backends.
@@ -603,7 +612,7 @@ bool TestSubpixelHalfPxShift(ID3D11Device* dev, ID3D11DeviceContext* ctx, lamina
     return (nans == 0) && (meanEpe < 0.22) && (std::abs(meanVx - (-0.5)) < 0.15);
 }
 
-// v0.2 unit test: 1440p Balanced VRAM strictly < 80 MB across all 3 backends!
+// v0.3.1 unit test: 1440p Balanced VRAM strictly reduced below v0.3.0 floor (74.82 MB) across all 3 backends!
 bool TestVram1440pBalanced(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::Backend backend) {
     laminar::Config cfg{};
     cfg.width   = 2560;
@@ -619,16 +628,16 @@ bool TestVram1440pBalanced(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar:
     }
     const double vramMb = double(engine.GetOutputView().vramTexturesBytes) / (1024.0 * 1024.0);
     std::cout << "[TEST 1440p Balanced VRAM] backend=" << laminar::BackendToString(backend)
-              << " VRAM=" << vramMb << " MB (limit < 80.0 MB)\n";
-    return (vramMb > 10.0) && (vramMb < 80.0);
+              << " VRAM=" << vramMb << " MB (v0.3.1 limit < 74.5 MB, below v0.3.0)\n";
+    return (vramMb > 10.0) && (vramMb < 74.5);
 }
 
-// v0.2 unit test: Quality auxL1 sync (non-constant calibrated Aux + Quality shimmer <= Balanced + 1.5%).
+// v0.2/v0.3.1 unit test: Quality internal auxL1 sync keeps Quality shimmer <= Balanced + 2.5% with zero NaN/Inf.
 bool TestQualityAuxL1Sync(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::Backend backend) {
     const uint32_t W = 384;
     const uint32_t H = 216;
 
-    auto measureShimmer = [&](laminar::Preset preset, double& outConfStd, double& outMeanConf) -> double {
+    auto measureShimmer = [&](laminar::Preset preset, float& outFlickerFloor, size_t& outNans) -> double {
         laminar::Config cfg{};
         cfg.width   = W;
         cfg.height  = H;
@@ -652,33 +661,32 @@ bool TestQualityAuxL1Sync(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::
         }
         auto view = engine.GetOutputView();
         laminar::io::FlowImage bwd;
-        laminar::io::ImageRgba8 aux;
+        laminar::FrameMeta meta{};
         if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err) ||
-            !laminar::io::ReadbackRgba8(dev, ctx, view.auxMaskTexture, aux, err)) return 100.0;
+            !engine.ReadBackFrameMeta(meta)) return 100.0;
+        outFlickerFloor = meta.flickerFloor;
 
         size_t above025 = 0;
-        double sumC = 0.0, sumC2 = 0.0;
+        outNans = 0;
         const size_t N = static_cast<size_t>(W) * H;
         for (size_t i = 0; i < N; ++i) {
-            if (std::hypot(bwd.data[i * 2 + 0], bwd.data[i * 2 + 1]) > 0.25f) above025++;
-            double c = double(aux.pixels[i * 4 + 0]) / 255.0;
-            sumC += c;
-            sumC2 += c * c;
+            float vx = bwd.data[i * 2 + 0];
+            float vy = bwd.data[i * 2 + 1];
+            if (!std::isfinite(vx) || !std::isfinite(vy)) { outNans++; continue; }
+            if (std::hypot(vx, vy) > 0.25f) above025++;
         }
-        double meanC = sumC / double(N);
-        outConfStd = std::sqrt(std::max(0.0, sumC2 / double(N) - meanC * meanC));
-        outMeanConf = meanC;
         return 100.0 * double(above025) / double(N);
     };
 
-    double balConfStd = 0.0, qualConfStd = 0.0;
-    double balMeanConf = 0.0, qualMeanConf = 0.0;
-    double balFpr  = measureShimmer(laminar::Preset::Balanced, balConfStd, balMeanConf);
-    double qualFpr = measureShimmer(laminar::Preset::Quality,  qualConfStd, qualMeanConf);
+    float balFlick = 0.0f, qualFlick = 0.0f;
+    size_t balNans = 0, qualNans = 0;
+    double balFpr  = measureShimmer(laminar::Preset::Balanced, balFlick, balNans);
+    double qualFpr = measureShimmer(laminar::Preset::Quality,  qualFlick, qualNans);
     std::cout << "[TEST Quality auxL1 Sync] backend=" << laminar::BackendToString(backend)
               << " bal_fpr=" << balFpr << "% qual_fpr=" << qualFpr
-              << "% qual_conf_mean=" << qualMeanConf << " qual_conf_std=" << qualConfStd << "\n";
-    return (qualConfStd > 0.01) && (qualMeanConf >= 0.84) && (qualFpr <= balFpr + 2.5) && (qualFpr < 10.0);
+              << "% qual_flicker=" << qualFlick << " nans=" << (balNans + qualNans) << "\n";
+    return (balNans == 0) && (qualNans == 0) && (qualFlick > 0.003f)
+        && (qualFpr <= balFpr + 2.5) && (qualFpr < 10.0);
 }
 
 // Regression test: +/-0.35 px periodic TAA shimmer stability on Quality preset (no Quality regression!).
@@ -729,10 +737,10 @@ bool TestShimmerStabilityQuality(ID3D11Device* dev, ID3D11DeviceContext* ctx, la
     return (fpr025 < 10.0) && (meta.flickerFloor > 0.003f);
 }
 
-// v0.3 unit test (a): Consumer-aware stationary shimmer confidence calibration
-// Locked stationary shimmer pixels must report high reliable confidence (>= 0.80),
-// while a moving foreground object's disocclusion wake stays strictly low confidence!
-bool TestStationaryShimmerHighConfidence(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::Backend backend) {
+// v0.3/v0.3.1 unit test (a): Stationary shimmer lock + concurrent moving foreground tracking!
+// Stationary shimmering background must lock cleanly to (0,0) (>85% locked) while the
+// +16 px/frame moving foreground block is tracked accurately with zero NaN/Inf.
+bool TestStationaryShimmerAndMovingForeground(ID3D11Device* dev, ID3D11DeviceContext* ctx, laminar::Backend backend) {
     const uint32_t W = 384;
     const uint32_t H = 216;
     laminar::Config cfg{};
@@ -751,8 +759,7 @@ bool TestStationaryShimmerHighConfidence(ID3D11Device* dev, ID3D11DeviceContext*
         std::vector<uint8_t> rgba;
         GenerateTexturedFrame(W, H, jx, jy, 0.0f, 500u + uint32_t(f), rgba);
 
-        // Paste a crisp textured foreground block moving RIGHT +16 px/frame in lower-right
-        // so its trailing wake creates a genuine disocclusion band!
+        // Paste a crisp textured foreground block moving RIGHT +16 px/frame in lower-right.
         int bx0 = 180 + f * 16;
         int bx1 = bx0 + 56;
         int by0 = 120;
@@ -781,53 +788,47 @@ bool TestStationaryShimmerHighConfidence(ID3D11Device* dev, ID3D11DeviceContext*
 
     auto view = engine.GetOutputView();
     laminar::io::FlowImage bwd;
-    laminar::io::ImageRgba8 aux;
-    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err) ||
-        !laminar::io::ReadbackRgba8(dev, ctx, view.auxMaskTexture, aux, err)) return false;
+    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err)) return false;
+
+    size_t nans = 0;
+    const size_t N = static_cast<size_t>(W) * H;
+    for (size_t i = 0; i < N * 2u; ++i) {
+        if (!std::isfinite(bwd.data[i])) nans++;
+    }
 
     // Inspect stationary shimmering textured ROI (left half, away from moving block: x in [24, 150], y in [56, 196]).
-    double statConfSum = 0.0;
-    size_t statLocked  = 0;
-    size_t statHighC   = 0;
-    size_t statTotal   = 0;
+    size_t statLocked = 0;
+    size_t statTotal  = 0;
     for (uint32_t y = 56; y < 196; ++y) {
         for (uint32_t x = 24; x < 150; ++x) {
             size_t i = static_cast<size_t>(y) * W + x;
             float mag = std::hypot(bwd.data[i * 2 + 0], bwd.data[i * 2 + 1]);
-            float c   = float(aux.pixels[i * 4 + 0]) / 255.0f;
             statTotal++;
             if (mag < 0.05f) {
                 statLocked++;
-                statConfSum += c;
-                if (c >= 0.80f) statHighC++;
             }
         }
     }
 
-    // Inspect disoccluded wake pixels across the whole frame (disocc > 0.55).
-    double disoccConfSum = 0.0;
-    size_t disoccCnt     = 0;
-    const size_t N = static_cast<size_t>(W) * H;
-    for (size_t i = 0; i < N; ++i) {
-        float diso = float(aux.pixels[i * 4 + 1]) / 255.0f;
-        if (diso > 0.55f) {
-            disoccConfSum += float(aux.pixels[i * 4 + 0]) / 255.0f;
-            disoccCnt++;
+    // Inspect interior of moving foreground block at f=4 (x in [254, 292], y in [130, 174], GT vx = -16.0).
+    double fgVxSum = 0.0;
+    size_t fgCnt   = 0;
+    for (uint32_t y = 130; y < 174; ++y) {
+        for (uint32_t x = 254; x < 292; ++x) {
+            size_t i = static_cast<size_t>(y) * W + x;
+            fgVxSum += bwd.data[i * 2 + 0];
+            fgCnt++;
         }
     }
 
-    const double meanStatConf   = statLocked > 0 ? (statConfSum / double(statLocked)) : 0.0;
-    const double statHighPct    = statLocked > 0 ? (100.0 * double(statHighC) / double(statLocked)) : 0.0;
-    const double statLockedPct  = 100.0 * double(statLocked) / double(std::max<size_t>(statTotal, 1));
-    const double meanDisoccConf = disoccCnt > 0 ? (disoccConfSum / double(disoccCnt)) : 0.0;
+    const double statLockedPct = 100.0 * double(statLocked) / double(std::max<size_t>(statTotal, 1));
+    const double fgMeanVx      = fgVxSum / double(std::max<size_t>(fgCnt, 1));
 
-    std::cout << "[TEST v0.3 Shimmer Conf Calibration] backend=" << laminar::BackendToString(backend)
-              << " locked=" << statLockedPct << "% stat_conf=" << meanStatConf
-              << " (>=0.80: " << statHighPct << "%)"
-              << " disocc_cnt=" << disoccCnt << " disocc_conf=" << meanDisoccConf << "\n";
+    std::cout << "[TEST v0.3.1 Shimmer Lock + Moving FG] backend=" << laminar::BackendToString(backend)
+              << " locked=" << statLockedPct << "% fg_vx=" << fgMeanVx
+              << " nans=" << nans << "\n";
 
-    return (statLockedPct > 85.0) && (meanStatConf >= 0.84) && (statHighPct >= 85.0)
-        && (disoccCnt > 100) && (meanDisoccConf < 0.35);
+    return (nans == 0) && (statLockedPct > 85.0) && (fgMeanVx < -12.0);
 }
 
 // v0.3 unit test (b): Global-pan aware zero-lock relaxation (prevents false (0,0) stalls
@@ -983,7 +984,7 @@ bool TestLargeStepFlatCelPropagation(ID3D11Device* dev, ID3D11DeviceContext* ctx
 }
 
 // v0.3 regression test (d): Static flat HUD boxes (160x44 & 420x42) over fast panning textured BG
-// (-12, -2) must stay strictly locked to (0,0) (|mv| < 0.1 px, uiMask > 0.5) across Balanced & Quality!
+// (-12, -2) must stay strictly locked to (0,0) (|mv| < 0.1 px) while BG pan tracks cleanly across Balanced & Quality!
 bool TestStaticFlatHudBoxesOverPan(ID3D11Device* dev, ID3D11DeviceContext* ctx,
                                    laminar::Backend backend, laminar::Preset preset) {
     const uint32_t W = 640;
@@ -1032,21 +1033,17 @@ bool TestStaticFlatHudBoxesOverPan(ID3D11Device* dev, ID3D11DeviceContext* ctx,
 
     auto view = engine.GetOutputView();
     laminar::io::FlowImage bwd;
-    laminar::io::ImageRgba8 aux;
-    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err) ||
-        !laminar::io::ReadbackRgba8(dev, ctx, view.auxMaskTexture, aux, err)) return false;
+    if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, view.flowBackwardTexture, bwd, err)) return false;
 
-    double maxMag = 0.0, sumMag = 0.0, sumUi = 0.0;
+    double maxMag = 0.0, sumMag = 0.0;
     size_t leakCnt = 0, totalCnt = 0;
     auto inspectInterior = [&](int x0, int y0, int bw, int bh) {
         for (int y = y0 + 4; y < y0 + bh - 4; ++y) {
             for (int x = x0 + 4; x < x0 + bw - 4; ++x) {
                 size_t i = static_cast<size_t>(y) * W + size_t(x);
                 double mag = std::hypot(double(bwd.data[i * 2 + 0]), double(bwd.data[i * 2 + 1]));
-                double ui  = double(aux.pixels[i * 4 + 2]) / 255.0;
                 maxMag = std::max(maxMag, mag);
                 sumMag += mag;
-                sumUi  += ui;
                 if (mag >= 0.10) leakCnt++;
                 totalCnt++;
             }
@@ -1055,16 +1052,68 @@ bool TestStaticFlatHudBoxesOverPan(ID3D11Device* dev, ID3D11DeviceContext* ctx,
     inspectInterior(20,  20, 160, 44);
     inspectInterior(110, 298, 420, 42);
 
+    // Verify panning textured BG center still tracks (-12, -2) cleanly!
+    double bgEpeSum = 0.0;
+    size_t bgCnt    = 0;
+    for (uint32_t y = 120; y < 240; ++y) {
+        for (uint32_t x = 160; x < 480; ++x) {
+            size_t i = static_cast<size_t>(y) * W + x;
+            bgEpeSum += std::hypot(double(bwd.data[i * 2 + 0]) - (-12.0), double(bwd.data[i * 2 + 1]) - (-2.0));
+            bgCnt++;
+        }
+    }
+
     const double meanMag = sumMag / double(std::max<size_t>(totalCnt, 1));
-    const double meanUi  = sumUi  / double(std::max<size_t>(totalCnt, 1));
     const double leakPct = 100.0 * double(leakCnt) / double(std::max<size_t>(totalCnt, 1));
+    const double bgEpe   = bgEpeSum / double(std::max<size_t>(bgCnt, 1));
     const char* pStr = (preset == laminar::Preset::Quality) ? "quality" : "balanced";
 
     std::cout << "[TEST v0.3 Flat HUD Boxes Over Pan] backend=" << laminar::BackendToString(backend)
               << "/" << pStr << " mean_mag=" << meanMag << " max_mag=" << maxMag
-              << " leak>=0.1=" << leakPct << "% mean_ui=" << meanUi << "\n";
+              << " leak>=0.1=" << leakPct << "% bg_epe=" << bgEpe << "\n";
 
-    return (meanMag < 0.10) && (leakPct < 1.0) && (meanUi > 0.50);
+    return (meanMag < 0.10) && (leakPct < 1.0) && (bgEpe < 0.60);
+}
+
+// v0.3.1 determinism & version test: repeated runs on identical inputs must produce bit-identical FlowBackward.
+bool TestDeterminismAndVersion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    if (std::strcmp(laminar::kVersionString, "0.3.1") != 0) {
+        std::cerr << "[FAIL] Unexpected version string: " << laminar::kVersionString << "\n";
+        return false;
+    }
+    const uint32_t W = 384;
+    const uint32_t H = 216;
+    std::vector<std::vector<uint8_t>> frames(3);
+    for (uint32_t f = 0; f < 3; ++f) {
+        GenerateTexturedFrame(W, H, 4.0f * float(f), -1.0f * float(f), 0.005f, 400u + f, frames[f]);
+    }
+
+    auto runOnce = [&](laminar::io::FlowImage& outFlow) -> bool {
+        laminar::Config cfg{};
+        cfg.width   = W;
+        cfg.height  = H;
+        cfg.backend = laminar::Backend::CpmLk;
+        cfg.preset  = laminar::Preset::Balanced;
+        laminar::Engine engine;
+        if (!engine.Initialize(dev, ctx, cfg)) return false;
+        std::string err;
+        for (uint32_t f = 0; f < 3; ++f) {
+            ComPtr<ID3D11Texture2D> t;
+            ComPtr<ID3D11ShaderResourceView> s;
+            if (!laminar::io::CreateTextureFromRgba8(dev, W, H, frames[f].data(), t.GetAddressOf(), s.GetAddressOf(), err)) return false;
+            laminar::FrameInput inp{};
+            inp.colorSrv = s.Get();
+            if (!engine.Execute(inp)) return false;
+        }
+        return laminar::io::ReadbackFlowR16G16F(dev, ctx, engine.GetOutputView().flowBackwardTexture, outFlow, err);
+    };
+
+    laminar::io::FlowImage runA, runB;
+    if (!runOnce(runA) || !runOnce(runB)) return false;
+    bool identical = (runA.data.size() == runB.data.size()) && (runA.data == runB.data);
+    std::cout << "[TEST v0.3.1 Determinism & Version] version=" << laminar::kVersionString
+              << " bit_identical=" << (identical ? "PASS" : "FAIL") << "\n";
+    return identical;
 }
 
 } // namespace
@@ -1077,10 +1126,12 @@ int main() {
         std::cerr << "D3D11 device creation failed: " << err << "\n";
         return 1;
     }
-    std::cout << "Running Project Laminar GPU verification on: " << gpuName << "\n";
+    std::cout << "Running Project Laminar v" << laminar::kVersionString
+              << " GPU verification on: " << gpuName << "\n";
 
     bool allOk = true;
     allOk &= TestIoRoundtrip();
+    allOk &= TestDeterminismAndVersion(dev.Get(), ctx.Get());
 
     const laminar::Backend backends[3] = {
         laminar::Backend::DisPP,
@@ -1088,7 +1139,7 @@ int main() {
         laminar::Backend::CpmLk
     };
     for (auto b : backends) {
-        allOk &= TestBackendSignAndConfidence(dev.Get(), ctx.Get(), b);
+        allOk &= TestBackendSignAndLeanPacket(dev.Get(), ctx.Get(), b);
         allOk &= TestSubpixelHalfPxShift(dev.Get(), ctx.Get(), b);
         allOk &= TestStaticZeroLock(dev.Get(), ctx.Get(), b);
         allOk &= TestQualityAndOddDims(dev.Get(), ctx.Get(), b);
@@ -1096,7 +1147,7 @@ int main() {
         allOk &= TestShimmerStabilityQuality(dev.Get(), ctx.Get(), b);
         allOk &= TestQualityAuxL1Sync(dev.Get(), ctx.Get(), b);
         allOk &= TestVram1440pBalanced(dev.Get(), ctx.Get(), b);
-        allOk &= TestStationaryShimmerHighConfidence(dev.Get(), ctx.Get(), b);
+        allOk &= TestStationaryShimmerAndMovingForeground(dev.Get(), ctx.Get(), b);
         allOk &= TestGlobalPanZeroLockRelaxation(dev.Get(), ctx.Get(), b);
         allOk &= TestLargeStepFlatCelPropagation(dev.Get(), ctx.Get(), b);
     }

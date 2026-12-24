@@ -2,14 +2,14 @@
 #include "lam_common.hlsli"
 
 // ============================================================================
-// Shared Stage 1: L0 History Snapshot, Feature Pyramid Generation &
+// Shared Stage 1: Feature Pyramid Generation &
 // 1-Frame Instantaneous SCD + Whole-Frame Duplicate Detection
 // ============================================================================
 
 cbuffer PrepConstants : register(b0) {
     uint2  g_dstDims;
     uint2  g_srcDims;       // active source dims in Downsample; full L0 dims in ScdAccumulate
-    float2 g_invSrcTexDims; // 1.0 / actual texture dims (supports aliased L1 inside outAuxPacket!)
+    float2 g_invSrcTexDims; // 1.0 / source texture dims
     uint   g_transfer;
     float  g_sdrWhiteNits;
     uint   g_frameIndex;
@@ -19,27 +19,6 @@ cbuffer PrepConstants : register(b0) {
 };
 
 SamplerState g_linearClamp : register(s0);
-
-// ----------------------------------------------------------------------------
-// Pass 1.0: CS_SnapshotHistL0
-// Archives previous frame's StaticUIMask (from outAuxPacket.b) and frame t-2's
-// luma (from featColorL0[curC].r before CS_PrepL0 overwrites it) into a single
-// compact R8G8_UNORM history texture (-14.06 MB VRAM @ 1440p!).
-// ----------------------------------------------------------------------------
-Texture2D<float4>   g_prevAuxPacket : register(t0);
-Texture2D<float4>   g_prev2ColorL0  : register(t1);
-RWTexture2D<float2> g_outHistL0     : register(u0);
-
-[numthreads(16, 16, 1)]
-void CS_SnapshotHistL0(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= g_dstDims.x || dtid.y >= g_dstDims.y) {
-        return;
-    }
-    int3 p3 = int3(dtid.xy, 0);
-    float prevUi = g_prevAuxPacket.Load(p3).b;
-    float prev2Y = (g_hasPrev2 != 0u) ? g_prev2ColorL0.Load(p3).r : 0.0f;
-    g_outHistL0[dtid.xy] = float2(prevUi, prev2Y);
-}
 
 // ----------------------------------------------------------------------------
 // Pass 1A: CS_PrepL0

@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: MPL-2.0
 #include "laminar_shaders.h"
 
-#include "cs_snapshot_hist_l0.h"
 #include "cs_prep_l0.h"
 #include "cs_downsample_aa.h"
 #include "cs_scd_accumulate.h"
@@ -51,7 +50,6 @@ bool ShaderSet::Create(ID3D11Device* device, std::string& outError) {
         return false;
     }
 
-    if (!CreateCS(device, g_cs_snapshot_hist_l0, snapshotHistL0, "CS_SnapshotHistL0", outError)) return false;
     if (!CreateCS(device, g_cs_prep_l0, prepL0, "CS_PrepL0", outError)) return false;
     if (!CreateCS(device, g_cs_downsample_aa, downsampleAA, "CS_DownsampleAntialiased", outError)) return false;
     if (!CreateCS(device, g_cs_scd_accumulate, scdAccumulate, "CS_ScdAccumulate", outError)) return false;

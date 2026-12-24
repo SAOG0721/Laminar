@@ -2,6 +2,7 @@
 build/
 build_v01/
 build_v02/
+build_v03/
 dist/
 out/
 .vs/

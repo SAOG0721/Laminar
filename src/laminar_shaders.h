@@ -8,8 +8,7 @@
 namespace laminar {
 
 struct ShaderSet {
-    // Stage 1: Feature Pyramid, L0 History Snapshot & 1-Frame SCD
-    Microsoft::WRL::ComPtr<ID3D11ComputeShader> snapshotHistL0;
+    // Stage 1: Feature Pyramid & 1-Frame SCD
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> prepL0;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> downsampleAA;
     Microsoft::WRL::ComPtr<ID3D11ComputeShader> scdAccumulate;
