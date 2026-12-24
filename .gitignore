@@ -1,0 +1,26 @@
+# Build outputs & release archives
+build/
+build_v01/
+build_v02/
+dist/
+out/
+.vs/
+CMakeUserPresets.json
+
+# Compiled binaries and intermediates
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.dll
+*.exe
+*.cso
+
+# Python / benchmark caches & generated datasets/results
+__pycache__/
+*.pyc
+.pytest_cache/
+bench/data/
+bench/results/
+*.flo
