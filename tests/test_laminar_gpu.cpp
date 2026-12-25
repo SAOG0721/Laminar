@@ -28,8 +28,8 @@ template <typename T>
 concept HasAuxMaskSrv = requires(const T& v) { v.auxMaskSrv; };
 static_assert(!HasAuxMaskTexture<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskTexture");
 static_assert(!HasAuxMaskSrv<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskSrv");
-static_assert(laminar::kVersionMajor == 0u && laminar::kVersionMinor == 4u && laminar::kVersionPatch == 1u,
-              "Expected Laminar v0.4.1 version constants");
+static_assert(laminar::kVersionMajor == 0u && laminar::kVersionMinor == 5u && laminar::kVersionPatch == 0u,
+              "Expected Laminar v0.5.0 version constants");
 
 using Microsoft::WRL::ComPtr;
 
@@ -1498,9 +1498,241 @@ bool TestCheckerboardHaltonShimmerBalanced(ID3D11Device* dev, ID3D11DeviceContex
         && (maxPatchFpr[0] < 3.0) && (maxPatchFpr[1] < 3.0);
 }
 
-// v0.4.1 determinism & version test: repeated runs on identical inputs must produce bit-identical FlowBackward.
+// v0.5.0 regression test (1): Synthetic high-contrast 1D periodic horizontal stripes framed by 2D textured
+// borders under both half-period (V = P/2) and near-full-period (V ~= P) vertical motion across DIS++ Quality
+// and CPM-LK Quality. Catches periodic cycle-skip / zero-lock collapse (fails severely on v0.4.1, passes cleanly on v0.5.0).
+bool TestPeriodic1dHorizontalStripesMotion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    const uint32_t W = 960;
+    const uint32_t H = 540;
+    const float kPeriod = 32.0f;
+    const uint32_t kFrames = 5;
+    const uint32_t kPanelW = 240;
+    const uint32_t kPanelH = 220;
+
+    auto renderFrame = [&](float shiftY, float panelX0, float panelY0, std::vector<uint8_t>& rgba) {
+        rgba.resize(size_t(W) * H * 4u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                float sx = float(x);
+                float sy = float(y) - shiftY; // Content moves DOWN by +shiftY -> CurrentToPrevious mv.y = -shiftY
+                bool inPanel = (sx >= panelX0 && sx < panelX0 + float(kPanelW) &&
+                                sy >= panelY0 && sy < panelY0 + float(kPanelH));
+                float r, g, b;
+                if (inPanel) {
+                    float wave = std::sin(2.0f * 3.14159265f * sy / kPeriod);
+                    float sharp = std::clamp(0.5f + 0.38f * std::tanh(3.5f * wave), 0.10f, 0.90f);
+                    r = sharp * 0.94f;
+                    g = sharp * 0.94f;
+                    b = sharp * 0.94f;
+                } else {
+                    float n0 = ValueNoise2D(sx * 0.040f, sy * 0.040f, 491u);
+                    float n1 = ValueNoise2D(sx * 0.110f, sy * 0.110f, 501u);
+                    float n2 = ValueNoise2D(sx * 0.270f, sy * 0.270f, 509u);
+                    r = 0.08f + 0.44f * n0 + 0.26f * n1 + 0.16f * n2;
+                    g = 0.08f + 0.42f * n1 + 0.28f * n0 + 0.16f * n2;
+                    b = 0.08f + 0.44f * n2 + 0.26f * n0 + 0.16f * n1;
+                }
+                size_t idx = (size_t(y) * W + x) * 4u;
+                rgba[idx + 0] = ClampU8(r);
+                rgba[idx + 1] = ClampU8(g);
+                rgba[idx + 2] = ClampU8(b);
+                rgba[idx + 3] = 255u;
+            }
+        }
+    };
+
+    const laminar::Backend backends[2] = { laminar::Backend::DisPP, laminar::Backend::CpmLk };
+    const float stepYs[2] = { 0.50f * kPeriod, 0.96f * kPeriod }; // half-period (16 px/f) and V ~= P (30.72 px/f)
+    double worstEpe = 0.0;
+    double worstZeroLockPct = 0.0;
+    size_t totalNans = 0;
+
+    for (float dy : stepYs) {
+        const float panelX0 = float((W - kPanelW) / 2u);
+        const float panelY0 = std::max(40.0f, float(H - kPanelH) * 0.5f - dy * 2.0f);
+        std::vector<std::vector<uint8_t>> frames(kFrames);
+        for (uint32_t f = 0; f < kFrames; ++f) {
+            renderFrame(dy * float(f), panelX0, panelY0, frames[f]);
+        }
+        const float finalShiftY = dy * float(kFrames - 1u);
+        const uint32_t roiX0 = uint32_t(panelX0) + 24u;
+        const uint32_t roiX1 = uint32_t(panelX0) + kPanelW - 24u;
+        const uint32_t roiY0 = std::max<uint32_t>(16u, uint32_t(panelY0 + finalShiftY) + 24u);
+        const uint32_t roiY1 = std::min<uint32_t>(H - 16u, uint32_t(panelY0 + float(kPanelH) + finalShiftY) - 24u);
+
+        for (auto backend : backends) {
+            laminar::Config cfg{};
+            cfg.width   = W;
+            cfg.height  = H;
+            cfg.backend = backend;
+            cfg.preset  = laminar::Preset::Quality;
+
+            laminar::Engine engine;
+            if (!engine.Initialize(dev, ctx, cfg)) return false;
+
+            std::string err;
+            for (uint32_t f = 0; f < kFrames; ++f) {
+                ComPtr<ID3D11Texture2D> t;
+                ComPtr<ID3D11ShaderResourceView> s;
+                if (!laminar::io::CreateTextureFromRgba8(dev, W, H, frames[f].data(), t.GetAddressOf(), s.GetAddressOf(), err)) return false;
+                laminar::FrameInput inp{};
+                inp.colorSrv = s.Get();
+                if (!engine.Execute(inp)) return false;
+            }
+
+            laminar::io::FlowImage flow;
+            if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, engine.GetOutputView().flowBackwardTexture, flow, err)) return false;
+
+            double sumEpe = 0.0;
+            size_t cnt = 0;
+            size_t zeroLocked = 0;
+            for (uint32_t y = roiY0; y < roiY1; ++y) {
+                for (uint32_t x = roiX0; x < roiX1; ++x) {
+                    const float vx = flow.data[(size_t(y) * W + x) * 2u + 0u];
+                    const float vy = flow.data[(size_t(y) * W + x) * 2u + 1u];
+                    if (!std::isfinite(vx) || !std::isfinite(vy)) { totalNans++; continue; }
+                    double epe = std::hypot(double(vx) - 0.0, double(vy) - double(-dy));
+                    sumEpe += epe;
+                    if (std::hypot(vx, vy) < 0.5f) zeroLocked++;
+                    cnt++;
+                }
+            }
+            double meanEpe = sumEpe / double(std::max<size_t>(cnt, 1));
+            double zeroPct = 100.0 * double(zeroLocked) / double(std::max<size_t>(cnt, 1));
+            worstEpe = std::max(worstEpe, meanEpe);
+            worstZeroLockPct = std::max(worstZeroLockPct, zeroPct);
+        }
+    }
+
+    std::cout << "[TEST v0.5.0 Periodic 1D Horizontal Stripes (Half-P & V~=P)] worst_epe=" << worstEpe
+              << " worst_zero_lock=" << worstZeroLockPct << "% nans=" << totalNans << "\n";
+    return (totalNans == 0) && (worstEpe < 2.8) && (worstZeroLockPct < 3.0);
+}
+
+// v0.5.0 regression test (2): Synthetic high-contrast 1D periodic slanted stripes (25 deg normal)
+// under both half-period (V = P/2) and near-full-period (V ~= P) motion across DIS++ Quality & CPM-LK Quality.
+// Catches oblique aperture drift & cycle-skip (v0.4.1 EPE 31..46 px -> v0.5.0 EPE < 2 px).
+bool TestPeriodic1dSlantedStripesMotion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    const uint32_t W = 960;
+    const uint32_t H = 540;
+    const float kPeriod = 36.0f;
+    const float kCosA = 0.9063078f; // cos(25 deg)
+    const float kSinA = 0.4226183f; // sin(25 deg)
+    const uint32_t kFrames = 5;
+    const uint32_t kPanelW = 260;
+    const uint32_t kPanelH = 220;
+
+    auto renderFrame = [&](float shiftX, float shiftY, float panelX0, float panelY0, std::vector<uint8_t>& rgba) {
+        rgba.resize(size_t(W) * H * 4u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                float sx = float(x) - shiftX;
+                float sy = float(y) - shiftY;
+                bool inPanel = (sx >= panelX0 && sx < panelX0 + float(kPanelW) &&
+                                sy >= panelY0 && sy < panelY0 + float(kPanelH));
+                float r, g, b;
+                if (inPanel) {
+                    float coord = sx * kCosA + sy * kSinA;
+                    float wave = std::sin(2.0f * 3.14159265f * coord / kPeriod);
+                    float sharp = std::clamp(0.5f + 0.38f * std::tanh(3.5f * wave), 0.10f, 0.90f);
+                    // Gentle directional illumination ramp across the slanted periodic surface
+                    float u = std::clamp((sx - panelX0) / float(kPanelW), 0.0f, 1.0f);
+                    float v = std::clamp((sy - panelY0) / float(kPanelH), 0.0f, 1.0f);
+                    sharp = std::clamp(sharp * (0.92f + 0.16f * (0.6f * u + 0.4f * v)), 0.05f, 0.96f);
+                    r = sharp * 0.94f;
+                    g = sharp * 0.94f;
+                    b = sharp * 0.94f;
+                } else {
+                    float n1 = ValueNoise2D(sx * 0.07f, sy * 0.07f, 601u);
+                    float n2 = ValueNoise2D(sx * 0.19f, sy * 0.19f, 613u);
+                    float n3 = ValueNoise2D(sx * 0.39f, sy * 0.39f, 619u);
+                    r = 0.15f + 0.40f * n1 + 0.25f * n2 + 0.12f * n3;
+                    g = 0.14f + 0.40f * n2 + 0.24f * n3 + 0.12f * n1;
+                    b = 0.16f + 0.42f * n3 + 0.22f * n1 + 0.12f * n2;
+                }
+                size_t idx = (size_t(y) * W + x) * 4u;
+                rgba[idx + 0] = ClampU8(r);
+                rgba[idx + 1] = ClampU8(g);
+                rgba[idx + 2] = ClampU8(b);
+                rgba[idx + 3] = 255u;
+            }
+        }
+    };
+
+    const laminar::Backend backends[2] = { laminar::Backend::DisPP, laminar::Backend::CpmLk };
+    const float mags[2] = { 0.50f * kPeriod, 0.96f * kPeriod }; // half-period (18 px/f) and V ~= P (34.56 px/f)
+    double worstEpe = 0.0;
+    double worstZeroLockPct = 0.0;
+    size_t totalNans = 0;
+
+    for (float mag : mags) {
+        const float dx = mag * kCosA;
+        const float dy = mag * kSinA;
+        const float panelX0 = std::max(60.0f, float(W - kPanelW) * 0.5f - dx * 2.0f);
+        const float panelY0 = std::max(40.0f, float(H - kPanelH) * 0.5f - dy * 2.0f);
+        std::vector<std::vector<uint8_t>> frames(kFrames);
+        for (uint32_t f = 0; f < kFrames; ++f) {
+            renderFrame(dx * float(f), dy * float(f), panelX0, panelY0, frames[f]);
+        }
+        const float finalShiftX = dx * float(kFrames - 1u);
+        const float finalShiftY = dy * float(kFrames - 1u);
+        const uint32_t roiX0 = std::max<uint32_t>(16u, uint32_t(panelX0 + finalShiftX) + 24u);
+        const uint32_t roiX1 = std::min<uint32_t>(W - 16u, uint32_t(panelX0 + float(kPanelW) + finalShiftX) - 24u);
+        const uint32_t roiY0 = std::max<uint32_t>(16u, uint32_t(panelY0 + finalShiftY) + 24u);
+        const uint32_t roiY1 = std::min<uint32_t>(H - 16u, uint32_t(panelY0 + float(kPanelH) + finalShiftY) - 24u);
+
+        for (auto backend : backends) {
+            laminar::Config cfg{};
+            cfg.width   = W;
+            cfg.height  = H;
+            cfg.backend = backend;
+            cfg.preset  = laminar::Preset::Quality;
+
+            laminar::Engine engine;
+            if (!engine.Initialize(dev, ctx, cfg)) return false;
+
+            std::string err;
+            for (uint32_t f = 0; f < kFrames; ++f) {
+                ComPtr<ID3D11Texture2D> t;
+                ComPtr<ID3D11ShaderResourceView> s;
+                if (!laminar::io::CreateTextureFromRgba8(dev, W, H, frames[f].data(), t.GetAddressOf(), s.GetAddressOf(), err)) return false;
+                laminar::FrameInput inp{};
+                inp.colorSrv = s.Get();
+                if (!engine.Execute(inp)) return false;
+            }
+
+            laminar::io::FlowImage flow;
+            if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, engine.GetOutputView().flowBackwardTexture, flow, err)) return false;
+
+            double sumEpe = 0.0;
+            size_t cnt = 0;
+            size_t zeroLocked = 0;
+            for (uint32_t y = roiY0; y < roiY1; ++y) {
+                for (uint32_t x = roiX0; x < roiX1; ++x) {
+                    const float vx = flow.data[(size_t(y) * W + x) * 2u + 0u];
+                    const float vy = flow.data[(size_t(y) * W + x) * 2u + 1u];
+                    if (!std::isfinite(vx) || !std::isfinite(vy)) { totalNans++; continue; }
+                    double epe = std::hypot(double(vx) - double(-dx), double(vy) - double(-dy));
+                    sumEpe += epe;
+                    if (std::hypot(vx, vy) < 0.5f) zeroLocked++;
+                    cnt++;
+                }
+            }
+            double meanEpe = sumEpe / double(std::max<size_t>(cnt, 1));
+            double zeroPct = 100.0 * double(zeroLocked) / double(std::max<size_t>(cnt, 1));
+            worstEpe = std::max(worstEpe, meanEpe);
+            worstZeroLockPct = std::max(worstZeroLockPct, zeroPct);
+        }
+    }
+
+    std::cout << "[TEST v0.5.0 Periodic 1D Slanted Stripes (Half-P & V~=P)] worst_epe=" << worstEpe
+              << " worst_zero_lock=" << worstZeroLockPct << "% nans=" << totalNans << "\n";
+    return (totalNans == 0) && (worstEpe < 2.8) && (worstZeroLockPct < 3.0);
+}
+
+// v0.5.0 determinism & version test: repeated runs on identical inputs must produce bit-identical FlowBackward.
 bool TestDeterminismAndVersion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
-    if (std::strcmp(laminar::kVersionString, "0.4.1") != 0) {
+    if (std::strcmp(laminar::kVersionString, "0.5.0") != 0) {
         std::cerr << "[FAIL] Unexpected version string: " << laminar::kVersionString << "\n";
         return false;
     }
@@ -1534,7 +1766,7 @@ bool TestDeterminismAndVersion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     laminar::io::FlowImage runA, runB;
     if (!runOnce(runA) || !runOnce(runB)) return false;
     bool identical = (runA.data.size() == runB.data.size()) && (runA.data == runB.data);
-    std::cout << "[TEST v0.4.1 Determinism & Version] version=" << laminar::kVersionString
+    std::cout << "[TEST v0.5.0 Determinism & Version] version=" << laminar::kVersionString
               << " bit_identical=" << (identical ? "PASS" : "FAIL") << "\n";
     return identical;
 }
@@ -1586,6 +1818,8 @@ int main() {
     allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::CpmLk, laminar::Preset::Quality);
     allOk &= TestStatic1dHudBorderUnderParallelPan(dev.Get(), ctx.Get());
     allOk &= TestCheckerboardHaltonShimmerBalanced(dev.Get(), ctx.Get());
+    allOk &= TestPeriodic1dHorizontalStripesMotion(dev.Get(), ctx.Get());
+    allOk &= TestPeriodic1dSlantedStripesMotion(dev.Get(), ctx.Get());
     allOk &= TestSceneCutInstantReset(dev.Get(), ctx.Get());
 
     if (!allOk) {

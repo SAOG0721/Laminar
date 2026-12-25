@@ -108,6 +108,7 @@ struct alignas(16) CBPrep {
     uint32_t forceReset;
     uint32_t hasPrev2;
     uint32_t writeCensus;
+    float    aaOffset;
 };
 
 struct alignas(16) CBDis {
@@ -396,24 +397,25 @@ struct Engine::Impl {
     }
 
     // ------------------------------------------------------------------------
-    // Shared v0.3 Stage 3B: Coarse L3 (1/8x) Edge-Stopping Flat Propagation
-    // Reuses propWeightL2[0..1] strictly within [0..levelW[3]-1, 0..levelH[3]-1]
-    // (0 extra VRAM!), computing inline LDS structure-tensor seeds -> 2x-4x
-    // spatial span for large-step flat cel interiors before descending L3 -> L2!
-    // Even dispatch count starts in flowA and finishes cleanly back in flowA!
+    // Shared Coarse (topL & L3) Edge-Stopping + Photometrically-Verified 1D-Stripe
+    // Propagation. Reuses propWeightL2[0..1] strictly within [0..w-1, 0..h-1]
+    // (0 extra VRAM!), carrying 2D-corner velocities across flat & 1D periodic
+    // regions before descending the pyramid! Even dispatch count finishes in flowA.
     // ------------------------------------------------------------------------
-    void RunFlatPropagationL3(bool backward, Tex2D& flowA, Tex2D& flowB) {
-        if (numLevels <= 3u) {
+    void RunFlatPropagationCoarse(uint32_t level, bool backward, Tex2D& flowA, Tex2D& flowB, uint32_t numDispatches) {
+        if (numLevels <= level || numDispatches < 2u) {
             return;
         }
-        const uint32_t w     = levelW[3];
-        const uint32_t h     = levelH[3];
-        const uint32_t tmplC = backward ? CurColorSlot(3u)  : PrevColorSlot(3u);
-        const uint32_t targC = backward ? PrevColorSlot(3u) : CurColorSlot(3u);
-        const char* passName = backward ? "Stage3B_FlatProp_L3_Bwd" : "Stage3B_FlatProp_L3_Fwd";
+        const uint32_t w     = levelW[level];
+        const uint32_t h     = levelH[level];
+        const uint32_t tmplC = backward ? CurColorSlot(level)  : PrevColorSlot(level);
+        const uint32_t targC = backward ? PrevColorSlot(level) : CurColorSlot(level);
+        const char* passName = (level >= 4u)
+            ? (backward ? "Stage2B_FlatProp_Top_Bwd" : "Stage2B_FlatProp_Top_Fwd")
+            : (backward ? "Stage3B_FlatProp_L3_Bwd"  : "Stage3B_FlatProp_L3_Fwd");
 
-        auto dispatchTileL3 = [&](uint32_t ldsIters, uint32_t flags,
-                                  Tex2D& srcF, Tex2D* srcW, Tex2D& dstF, Tex2D& dstW) {
+        auto dispatchTileCoarse = [&](uint32_t ldsIters, uint32_t flags,
+                                      Tex2D& srcF, Tex2D* srcW, Tex2D& dstF, Tex2D& dstW) {
             CBFlatProp cb{};
             cb.dims[0]     = w;
             cb.dims[1]     = h;
@@ -427,21 +429,21 @@ struct Engine::Impl {
                        {srcF.srv.Get(),
                         srcW ? srcW->srv.Get() : nullptr,
                         nullptr,
-                        featColor[tmplC][3].srv.Get(),
-                        featColor[targC][3].srv.Get(),
+                        featColor[tmplC][level].srv.Get(),
+                        featColor[targC][level].srv.Get(),
                         frameMetaSrv.Get()},
                        {dstF.uav.Get(), dstW.uav.Get()},
                        passName);
         };
 
-        // bit0=initWeights, bit1=inlineL3Aux -> 3u on first pass.
-        // Backward: 4 dispatches x 8 LDS steps = 32 L3 px (256 full-res px reach, ~0.02 ms!).
-        // Forward:  2 dispatches x 8 LDS steps = 16 L3 px (128 full-res px reach, ~0.01 ms!).
-        dispatchTileL3(8u, 3u, flowA, nullptr,           flowB, propWeightL2[0]);
-        dispatchTileL3(8u, 0u, flowB, &propWeightL2[0],  flowA, propWeightL2[1]);
-        if (backward) {
-            dispatchTileL3(8u, 0u, flowA, &propWeightL2[1], flowB, propWeightL2[0]);
-            dispatchTileL3(8u, 0u, flowB, &propWeightL2[0], flowA, propWeightL2[1]);
+        // bit0=initWeights, bit1=inlineCoarseAux; bit2=enable1DStripeMode on topL (L>=4) only so
+        // 2D-corner waves cross 512px+ periodic structures while L3/L2/L1 stay strictly edge-stopping on HUD/cel borders!
+        const uint32_t sFlag = (level >= 4u) ? 4u : 0u;
+        dispatchTileCoarse(8u, 3u | sFlag, flowA, nullptr,           flowB, propWeightL2[0]);
+        dispatchTileCoarse(8u, sFlag,      flowB, &propWeightL2[0],  flowA, propWeightL2[1]);
+        if (numDispatches >= 4u) {
+            dispatchTileCoarse(8u, sFlag,  flowA, &propWeightL2[1], flowB, propWeightL2[0]);
+            dispatchTileCoarse(8u, sFlag,  flowB, &propWeightL2[0], flowA, propWeightL2[1]);
         }
     }
 
@@ -550,23 +552,24 @@ struct Engine::Impl {
             const uint32_t topTargC  = backward ? PrevColorSlot(topL) : CurColorSlot(topL);
             const uint32_t topPrev2C = Prev2ColorSlot(topL);
 
-            // Coarse seed on top level.
+            // Coarse seed on top level (pass exact fullToCoarseScale in parentScale for competing prevGlobalMv).
             {
                 CBDis cb{};
                 cb.dims[0] = levelW[topL];
                 cb.dims[1] = levelH[topL];
                 cb.invDims[0] = 1.0f / float(levelW[topL]);
                 cb.invDims[1] = 1.0f / float(levelH[topL]);
-                cb.parentDims[0] = levelW[topL];
-                cb.parentDims[1] = levelH[topL];
-                cb.parentScale[0] = 1.0f;
-                cb.parentScale[1] = 1.0f;
+                cb.parentDims[0] = levelW[0];
+                cb.parentDims[1] = levelH[0];
+                float dirSign = backward ? 1.0f : -1.0f;
+                cb.parentScale[0] = dirSign * float(levelW[topL]) / float(levelW[0]);
+                cb.parentScale[1] = dirSign * float(levelH[topL]) / float(levelH[0]);
                 cb.useTemporal = (backward && hasTemporalFlow) ? 1u : 0u;
                 cb.levelIndex  = topL;
                 cb.zeroBias    = zeroBias;
                 UpdateCB(cb);
 
-                DispatchCS(shaders.disCoarseSeed.Get(), DivUp(levelW[topL], 16u), DivUp(levelH[topL], 16u),
+                DispatchCS(shaders.disCoarseSeed.Get(), DivUp(levelW[topL], 8u), DivUp(levelH[topL], 8u),
                            {featColor[topTmplC][topL].srv.Get(), featCensus[tmplCen][topL].srv.Get(),
                             featColor[topTargC][topL].srv.Get(), featCensus[targCen][topL].srv.Get(),
                             nullptr, temporalFlow[topL].srv.Get(), frameMetaSrv.Get()},
@@ -574,7 +577,7 @@ struct Engine::Impl {
                            backward ? "DIS_CoarseSeed_Bwd" : "DIS_CoarseSeed_Fwd");
             }
 
-            // Refine top level (sameLevelInit = 1).
+            // Refine top level (sameLevelInit = 1) + lightweight top-level 2D-corner/1D-stripe propagation.
             {
                 CBDis cb{};
                 cb.dims[0] = levelW[topL];
@@ -600,6 +603,7 @@ struct Engine::Impl {
                             frameMetaSrv.Get(), featColor[topPrev2C][topL].srv.Get()},
                            {flowPong[topL].uav.Get()},
                            backward ? "DIS_Refine_Top_Bwd" : "DIS_Refine_Top_Fwd");
+                RunFlatPropagationCoarse(topL, backward, flowPong[topL], flowPing[topL], backward ? 4u : 2u);
                 if (backward) {
                     ctx->CopyResource(temporalFlow[topL].tex.Get(), flowPong[topL].tex.Get());
                 }
@@ -644,7 +648,7 @@ struct Engine::Impl {
                            {flowPong[uL].uav.Get()},
                            passLabel);
                 if (uL == 3u) {
-                    RunFlatPropagationL3(backward, flowPong[3], flowPing[3]);
+                    RunFlatPropagationCoarse(3u, backward, flowPong[3], flowPing[3], backward ? 4u : 2u);
                 }
                 if (backward && uL > 2u) {
                     ctx->CopyResource(temporalFlow[uL].tex.Get(), flowPong[uL].tex.Get());
@@ -784,17 +788,18 @@ struct Engine::Impl {
             const uint32_t topTmplC = backward ? CurColorSlot(topL)  : PrevColorSlot(topL);
             const uint32_t topTargC = backward ? PrevColorSlot(topL) : CurColorSlot(topL);
 
-            // 1. Coarsest level seed + JFA polish.
+            // 1. Coarsest level seed (pass exact fullToCoarseScale in parentScale) + JFA polish + 1D-stripe prop.
             {
                 CBCpm cb{};
                 cb.dims[0]        = levelW[topL];
                 cb.dims[1]        = levelH[topL];
                 cb.invDims[0]     = 1.0f / float(levelW[topL]);
                 cb.invDims[1]     = 1.0f / float(levelH[topL]);
-                cb.parentDims[0]  = levelW[topL];
-                cb.parentDims[1]  = levelH[topL];
-                cb.parentScale[0] = 1.0f;
-                cb.parentScale[1] = 1.0f;
+                cb.parentDims[0]  = levelW[0];
+                cb.parentDims[1]  = levelH[0];
+                float dirSign = backward ? 1.0f : -1.0f;
+                cb.parentScale[0] = dirSign * float(levelW[topL]) / float(levelW[0]);
+                cb.parentScale[1] = dirSign * float(levelH[topL]) / float(levelH[0]);
                 cb.passFlags      = (backward && hasTemporalFlow) ? 2u : 0u;
                 cb.zeroBias       = zeroBias;
                 UpdateCB(cb);
@@ -826,6 +831,7 @@ struct Engine::Impl {
                             frameMetaSrv.Get(), costPing[topL].srv.Get()},
                            {flowPong[topL].uav.Get(), costPong[topL].uav.Get()},
                            backward ? "CPM_JFA_Top_Bwd" : "CPM_JFA_Top_Fwd");
+                RunFlatPropagationCoarse(topL, backward, flowPong[topL], flowPing[topL], backward ? 4u : 2u);
                 if (backward) {
                     ctx->CopyResource(temporalFlow[topL].tex.Get(), flowPong[topL].tex.Get());
                 }
@@ -899,7 +905,7 @@ struct Engine::Impl {
                 }
 
                 if (uL == 3u) {
-                    RunFlatPropagationL3(backward, *curF, *nxtF);
+                    RunFlatPropagationCoarse(3u, backward, *curF, *nxtF, backward ? 4u : 2u);
                 }
 
                 parentOutFlow = curF;
@@ -1646,6 +1652,7 @@ bool Engine::Execute(const FrameInput& input) {
         cb.invSrcTexDims[0] = 1.0f / float(impl_->levelW[L - 1u]);
         cb.invSrcTexDims[1] = 1.0f / float(impl_->levelH[L - 1u]);
         cb.writeCensus      = writeCen ? 1u : 0u;
+        cb.aaOffset         = (L >= 3u) ? 0.75f : 0.50f;
         impl_->UpdateCB(cb);
 
         const char* label = (L == 1u) ? "Stage1_Downsample_L1"

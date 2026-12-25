@@ -35,51 +35,59 @@ Texture2D<float4>           g_prev2Col     : register(t7);
 RWTexture2D<float2>         g_outFlow      : register(u0);
 RWTexture2D<float4>         g_outAux       : register(u1);
 
-// Color-affinity weighted 3x3 Census + YCoCg + Edge patch cost at integer/fractional displacement.
-// Color-affinity weighting stops background motion from dragging across static HUD & foreground edges!
-float EvalDisPatchCost(int2 p, float2 v) {
-    int2 maxC = int2(g_dims) - int2(1, 1);
-    int2 iv   = int2(round(v));
-    float2 fp = float2(p) + v;
-    float oobPenalty = IsInsideBounds(fp, float2(g_dims)) ? 0.0f : 0.25f;
+// Continuous sub-pixel 3x3 Ternary Census + hardware-TMU symmetric half-fractional bilinear YCoCg + Edge cost.
+// Evaluates T(q-h) and S(q+v-h) with h = 0.5*(v-round(v)) via hardware bilinear filtering so both sides
+// share the exact same bilinear MTF with zero software-bilinear ALU or LDS overhead!
+float EvalDisSeedCost(int2 p, float2 v) {
+    float2 fp         = float2(p) + v;
+    float  oobPenalty = IsInsideBounds(fp, float2(g_dims)) ? 0.0f : 0.25f;
 
-    float3 centerRgb = g_tmplCol.Load(int3(p, 0)).rgb;
-    float costSum = 0.0f;
-    float wSum    = 0.0f;
-    [unroll]
+    float2 h  = 0.5f * (v - round(v));
+    float2 vT = -h;
+    float2 vS = v - h;
+
+    float4 centerT   = g_tmplCol.SampleLevel(g_linearClamp, PixelToUv(float2(p) + vT, g_invDims), 0.0f);
+    float4 scCenter  = g_targCol.SampleLevel(g_linearClamp, PixelToUv(float2(p) + vS, g_invDims), 0.0f);
+    float  tauT      = max(0.010f, 0.015f * centerT.x);
+    float  tauS      = max(0.010f, 0.015f * scCenter.x);
+
+    float  colEdgSum = 2.0f * (ColorDiffYCoCg(centerT.rgb, scCenter.rgb) + 0.14f * abs(centerT.w - scCenter.w));
+    float  wSum      = 2.0f;
+    float  cenSum    = 0.0f;
+    float  cenWSum   = 0.0f;
+    [loop]
     for (int dy = -1; dy <= 1; ++dy) {
-        [unroll]
+        [loop]
         for (int dx = -1; dx <= 1; ++dx) {
-            int2 q  = clamp(p + int2(dx, dy), int2(0, 0), maxC);
-            int2 qi = clamp(q + iv, int2(0, 0), maxC);
+            if (dx == 0 && dy == 0) continue;
+            float2 qf = float2(p + int2(dx, dy));
+            float4 tc = g_tmplCol.SampleLevel(g_linearClamp, PixelToUv(qf + vT, g_invDims), 0.0f);
+            float4 sc = g_targCol.SampleLevel(g_linearClamp, PixelToUv(qf + vS, g_invDims), 0.0f);
 
-            float4 tc = g_tmplCol.Load(int3(q, 0));
-            float2 uv = PixelToUv(float2(q) + v, g_invDims);
-            float4 sc = g_targCol.SampleLevel(g_linearClamp, uv, 0.0f);
-
-            float w    = (dx == 0 && dy == 0) ? 2.0f : exp(-ColorDiffYCoCg(centerRgb, tc.rgb) * 11.0f);
+            float w    = exp(-ColorDiffYCoCg(centerT.rgb, tc.rgb) * 11.0f);
             float colD = ColorDiffYCoCg(tc.rgb, sc.rgb);
             float edgD = abs(tc.w - sc.w);
-            float tapC = 0.0f;
-            if (g_levelIndex == 1u) {
-                // At L1, avoid 7x7 Census reaching +/-6 full-res px across crisp 2px HUD/object borders!
-                tapC = 0.85f * colD + 0.15f * edgD;
-            } else {
-                uint  tC    = g_tmplCensus.Load(int3(q, 0));
-                uint  sC    = g_targCensus.Load(int3(qi, 0));
-                float cDist = CensusDistanceNorm(tC, sC);
-                tapC = 0.50f * cDist + 0.44f * colD + 0.06f * edgD;
-            }
-            costSum += w * tapC;
-            wSum    += w;
+            colEdgSum += w * (colD + 0.14f * edgD);
+            wSum      += w;
+
+            // Floor structural Census weight at 0.25 so dark cel outlines stay clearly visible while
+            // suppressing moving-background bleed across compact static HUD boxes at L4!
+            float cw = max(0.25f, w);
+            float st = (tc.x > centerT.x + tauT) ? 1.0f : ((tc.x < centerT.x - tauT) ? -1.0f : 0.0f);
+            float ss = (sc.x > scCenter.x + tauS) ? 1.0f : ((sc.x < scCenter.x - tauS) ? -1.0f : 0.0f);
+            cenSum  += cw * (abs(st - ss) * 0.5f);
+            cenWSum += cw;
         }
     }
-    return costSum / max(wSum, 1e-5f) + oobPenalty;
+    float colEdgAvg = colEdgSum / max(wSum, 1e-5f);
+    float cenAvg    = cenSum / max(cenWSum, 1e-5f);
+    return 0.45f * cenAvg + 0.55f * colEdgAvg + oobPenalty;
 }
 
 // ----------------------------------------------------------------------------
 // Pass A1: CS_DisCoarseSeed
-// Coarse CDDC star search (Census + YCoCg) + (0,0) + temporal warm-start.
+// LDS-backed Coarse CDDC star search (Sub-Pixel Census + YCoCg) + (0,0) +
+// temporal + competing prevGlobalMv + 2-stage fractional polish (+/-0.5, +/-0.25).
 // ----------------------------------------------------------------------------
 static const int2 kDisCddcOffsets[32] = {
     int2(-1, -1), int2( 0, -1), int2( 1, -1), int2(-1,  0),
@@ -92,38 +100,78 @@ static const int2 kDisCddcOffsets[32] = {
     int2(-6, -6), int2( 6, -6), int2(-6,  6), int2( 6,  6)
 };
 
-[numthreads(16, 16, 1)]
+[numthreads(8, 8, 1)]
 void CS_DisCoarseSeed(uint3 dtid : SV_DispatchThreadID) {
-    if (dtid.x >= g_dims.x || dtid.y >= g_dims.y) {
+    uint2 uPos = dtid.xy;
+    if (uPos.x >= g_dims.x || uPos.y >= g_dims.y) {
         return;
     }
-    int2 p = int2(dtid.xy);
+    int2 p = int2(uPos);
+
     FrameMeta meta = g_frameMeta[0];
     if (meta.sceneCutFlag != 0u || g_frameMeta[2].sceneCutFlag != 0u) {
-        g_outFlow[dtid.xy] = float2(0.0f, 0.0f);
+        g_outFlow[uPos] = float2(0.0f, 0.0f);
         return;
     }
 
     // Texture-gated (0,0) baseline (relaxed under active camera pan so low-contrast pan backgrounds flow cleanly!).
-    float  cEdge         = g_tmplCol.Load(int3(p, 0)).w;
-    float  texMask       = smoothstep(0.015f, 0.050f, cEdge);
-    float  prevGlobalSpd = (g_frameMeta[1].sceneCutFlag == 0u)
-        ? length(SanitizeFlow(float2(g_frameMeta[1].globalMvX, g_frameMeta[1].globalMvY)))
-        : 0.0f;
-    float  panActive     = smoothstep(0.75f, 1.75f, prevGlobalSpd);
-    float2 bestV         = float2(0.0f, 0.0f);
-    float  zeroRawCost   = EvalDisPatchCost(p, bestV);
-    float  bestC         = zeroRawCost - (0.0010f + 0.35f * EffectiveFlickerFloor(meta.flickerFloor)) * texMask * (1.0f - panActive);
+    float4 centerCol      = g_tmplCol.Load(int3(p, 0));
+    float  cEdge          = centerCol.w;
+    float  texMask        = smoothstep(0.015f, 0.050f, cEdge);
+    bool   prevMetaValid  = (g_frameMeta[1].sceneCutFlag == 0u);
+    float2 prevGlobFull   = prevMetaValid
+        ? SanitizeFlow(float2(g_frameMeta[1].globalMvX, g_frameMeta[1].globalMvY))
+        : float2(0.0f, 0.0f);
+    float  prevGlobalSpd  = length(prevGlobFull);
+    float  panActive      = smoothstep(0.75f, 1.75f, prevGlobalSpd);
+    float  effFlickSeed   = EffectiveFlickerFloor(meta.flickerFloor);
+    float2 bestV          = float2(0.0f, 0.0f);
+    float  zeroRawCost    = EvalDisSeedCost(p, bestV);
+    float  bestC          = zeroRawCost - (0.0010f + 0.35f * effFlickSeed) * texMask * (1.0f - panActive);
 
-    // Temporal warm-start candidate.
-    if (g_useTemporal != 0u && g_frameMeta[1].sceneCutFlag == 0u) {
+    // Static/texture-adaptive distance prior:
+    // Use half-step phase-flip + full-step match check to distinguish genuine static/semi-transparent HUD
+    // (fails eGlob<0.025 or eHalf>0.045 -> keep strong 0.008 prior!) from moving V~=P periodic stripes!
+    float2 prevGlobC = (prevMetaValid && prevGlobalSpd > 0.75f) ? (prevGlobFull * g_parentScale) : float2(0.0f, 0.0f);
+    float  zeroColDiff = ColorDiffYCoCg(centerCol.rgb, g_targCol.Load(int3(p, 0)).rgb);
+    bool   periodicSeedVeqP = false;
+    if ((zeroRawCost < 0.040f || zeroColDiff < 0.032f) && cEdge > 0.035f && panActive > 0.5f && dot(prevGlobC, prevGlobC) > 0.04f) {
+        float2 halfP = float2(p) + 0.5f * prevGlobC;
+        float2 fullP = float2(p) + prevGlobC;
+        if (IsInsideBounds(halfP, float2(g_dims)) && IsInsideBounds(fullP, float2(g_dims))) {
+            float3 sHalf = g_targCol.SampleLevel(g_linearClamp, PixelToUv(halfP, g_invDims), 0.0f).rgb;
+            float3 sFull = g_targCol.SampleLevel(g_linearClamp, PixelToUv(fullP, g_invDims), 0.0f).rgb;
+            periodicSeedVeqP = (ColorDiffYCoCg(centerCol.rgb, sHalf) > 0.045f)
+                            && (ColorDiffYCoCg(centerCol.rgb, sFull) < 0.025f);
+        }
+    }
+    bool  keepStaticPrior = (zeroRawCost < 0.040f || zeroColDiff < 0.035f) && ((panActive < 0.5f) || (!periodicSeedVeqP));
+    float priorGain = (keepStaticPrior || effFlickSeed > 0.006f)
+        ? (0.008f + 0.35f * effFlickSeed)
+        : (0.0020f * (0.50f + 0.50f * texMask));
+
+    // Temporal warm-start candidate (with distance prior so 1D frame-1 drift cannot snowball unchecked!).
+    if (g_useTemporal != 0u && prevMetaValid) {
         float2 tv = SanitizeFlow(g_temporalFlow.Load(int3(p, 0)));
         if (dot(tv, tv) > 1e-4f) {
-            float tc = EvalDisPatchCost(p, tv);
+            float tc = EvalDisSeedCost(p, tv) + priorGain * log2(1.0f + length(tv));
             if (tc < bestC) {
                 bestC = tc;
                 bestV = tv;
             }
+        }
+    }
+
+    // Competing exact sub-pixel prevGlobalMv/stride candidate (evaluated strictly by cost, never an override,
+    // with static-prior protection so static HUD boxes never lose a (0,0) tie!).
+    if (dot(prevGlobC, prevGlobC) > 1e-4f) {
+        float globPen = keepStaticPrior
+            ? (priorGain * log2(1.0f + length(prevGlobC)))
+            : (0.0008f + 0.25f * priorGain * log2(1.0f + length(prevGlobC)));
+        float gc = EvalDisSeedCost(p, prevGlobC) + globPen;
+        if (gc < bestC) {
+            bestC = gc;
+            bestV = prevGlobC;
         }
     }
 
@@ -132,55 +180,65 @@ void CS_DisCoarseSeed(uint3 dtid : SV_DispatchThreadID) {
         float2(-0.5f,  0.0f), float2( 0.5f,  0.0f), float2( 0.0f, -0.5f), float2( 0.0f,  0.5f),
         float2(-0.5f, -0.5f), float2( 0.5f, -0.5f), float2(-0.5f,  0.5f), float2( 0.5f,  0.5f)
     };
-    [unroll]
+    float halfRingPen = 0.004f * (1.0f - 0.75f * panActive * texMask);
+    [loop]
     for (int h = 0; h < 8; ++h) {
         float2 cand = kHalfRing[h];
-        float c = EvalDisPatchCost(p, cand) + 0.004f * (0.25f + 0.75f * texMask) * (1.0f - 0.75f * panActive);
+        float c = EvalDisSeedCost(p, cand) + halfRingPen;
         if (c < bestC) {
             bestC = c;
             bestV = cand;
         }
     }
 
-    // Multi-ring CDDC star around (0,0) with static/texture-adaptive distance prior:
-    // - Static HUD boxes (zeroRawCost < 0.040) and stationary high-texture (S2 checkerboard f=1, panActive ~ 0): strong 0.008 prior.
-    // - Fast moving low-contrast / pan regions: gentle 0.0015 prior!
-    float effFlickSeed = EffectiveFlickerFloor(meta.flickerFloor);
-    float priorGain = (zeroRawCost < 0.040f || effFlickSeed > 0.006f)
-        ? (0.008f + 0.35f * effFlickSeed)
-        : (0.002f * (0.25f + 0.75f * texMask));
+    // Multi-ring CDDC star around (0,0).
     [loop]
     for (uint k = 0u; k < 32u; ++k) {
         float2 cand = float2(kDisCddcOffsets[k]);
         float outerAliasPen = (k >= 24u && panActive < 0.5f) ? (0.008f * texMask) : 0.0f;
         float distPrior = priorGain * log2(1.0f + length(cand)) + outerAliasPen;
-        float c = EvalDisPatchCost(p, cand) + distPrior;
+        float c = EvalDisSeedCost(p, cand) + distPrior;
         if (c < bestC) {
             bestC = c;
             bestV = cand;
         }
     }
 
-    // Refine +/-1 around coarse winner.
+    // 2-stage fractional polish around coarse winner (+/-1 & +/-0.5, then +/-0.5 & +/-0.25)
+    // eliminates integer L4 quantization slides along tilted 1D periodic stripes!
     float2 baseV = bestV;
-    if (dot(baseV, baseV) > 1.5f) {
-        [unroll]
-        for (int dy = -1; dy <= 1; ++dy) {
-            [unroll]
-            for (int dx = -1; dx <= 1; ++dx) {
-                if (dx == 0 && dy == 0) continue;
-                float2 cand = baseV + float2(dx, dy);
-                float distPrior = priorGain * log2(1.0f + length(cand));
-                float c = EvalDisPatchCost(p, cand) + distPrior;
-                if (c < bestC) {
-                    bestC = c;
-                    bestV = cand;
-                }
-            }
+    static const float2 kDisPol1[8] = {
+        float2(-1.0f,  0.0f), float2( 1.0f,  0.0f), float2( 0.0f, -1.0f), float2( 0.0f,  1.0f),
+        float2(-0.5f, -0.5f), float2( 0.5f, -0.5f), float2(-0.5f,  0.5f), float2( 0.5f,  0.5f)
+    };
+    [loop]
+    for (int r1 = 0; r1 < 8; ++r1) {
+        float2 cand = baseV + kDisPol1[r1];
+        float distPrior = priorGain * log2(1.0f + length(cand));
+        float c = EvalDisSeedCost(p, cand) + distPrior;
+        if (c < bestC) {
+            bestC = c;
+            bestV = cand;
         }
     }
 
-    g_outFlow[dtid.xy] = SanitizeFlow(bestV);
+    baseV = bestV;
+    static const float2 kDisPol2[8] = {
+        float2(-0.5f,  0.0f), float2( 0.5f,  0.0f), float2( 0.0f, -0.5f), float2( 0.0f,  0.5f),
+        float2(-0.25f, 0.0f), float2( 0.25f, 0.0f), float2( 0.0f, -0.25f), float2( 0.0f,  0.25f)
+    };
+    [loop]
+    for (int r2 = 0; r2 < 8; ++r2) {
+        float2 cand = baseV + kDisPol2[r2];
+        float distPrior = 0.85f * priorGain * log2(1.0f + length(cand));
+        float c = EvalDisSeedCost(p, cand) + distPrior;
+        if (c < bestC) {
+            bestC = c;
+            bestV = cand;
+        }
+    }
+
+    g_outFlow[uPos] = SanitizeFlow(bestV);
 }
 
 // ----------------------------------------------------------------------------
@@ -197,44 +255,73 @@ static const int2 kThinSeedOffsets[16] = {
 
 groupshared float4 s_disFeat[14][14];
 
-// LDS-backed color-affinity weighted 3x3 Census + YCoCg + Edge patch cost for CS_DisRefine.
-// Uses [loop] + LDS template tile to eliminate global template loads & register bloat (dcl_temps 50 -> <=20).
+// Color-affinity weighted 3x3 symmetric half-fractional Ternary Census + YCoCg + Edge cost.
+// Uses direct LDS at L1 (fast sharp color-only init before Gauss-Newton) and hardware TMU bilinear
+// T(q-h) vs S(q+v-h) at L>=2 for zero-MTF-bias continuous Census!
 float EvalDisPatchCostLds(int2 p, int lx, int ly, float2 v) {
-    int2 maxC = int2(g_dims) - int2(1, 1);
-    int2 iv   = int2(round(v));
-    float2 fp = float2(p) + v;
-    float oobPenalty = IsInsideBounds(fp, float2(g_dims)) ? 0.0f : 0.25f;
+    float2 fp         = float2(p) + v;
+    float  oobPenalty = IsInsideBounds(fp, float2(g_dims)) ? 0.0f : 0.25f;
 
-    float3 centerRgb = s_disFeat[ly][lx].rgb;
-    float costSum = 0.0f;
-    float wSum    = 0.0f;
-    [loop]
-    for (int dy = -1; dy <= 1; ++dy) {
+    float result = 0.0f;
+    if (g_levelIndex == 1u) {
+        float4 centerT   = s_disFeat[ly][lx];
+        float4 scCenter  = g_targCol.SampleLevel(g_linearClamp, PixelToUv(fp, g_invDims), 0.0f);
+        float  colEdgSum = 2.0f * (ColorDiffYCoCg(centerT.rgb, scCenter.rgb) + 0.14f * abs(centerT.w - scCenter.w));
+        float  wSum      = 2.0f;
         [loop]
-        for (int dx = -1; dx <= 1; ++dx) {
-            int2 q  = clamp(p + int2(dx, dy), int2(0, 0), maxC);
-            float4 tc = s_disFeat[ly + dy][lx + dx];
-            float2 uv = PixelToUv(float2(q) + v, g_invDims);
-            float4 sc = g_targCol.SampleLevel(g_linearClamp, uv, 0.0f);
-
-            float w    = (dx == 0 && dy == 0) ? 2.0f : exp(-ColorDiffYCoCg(centerRgb, tc.rgb) * 11.0f);
-            float colD = ColorDiffYCoCg(tc.rgb, sc.rgb);
-            float edgD = abs(tc.w - sc.w);
-            float tapC = 0.0f;
-            if (g_levelIndex == 1u) {
-                tapC = 0.85f * colD + 0.15f * edgD;
-            } else {
-                int2 qi     = clamp(q + iv, int2(0, 0), maxC);
-                uint  tC    = g_tmplCensus.Load(int3(q, 0));
-                uint  sC    = g_targCensus.Load(int3(qi, 0));
-                float cDist = CensusDistanceNorm(tC, sC);
-                tapC = 0.50f * cDist + 0.44f * colD + 0.06f * edgD;
+        for (int dy = -1; dy <= 1; ++dy) {
+            [loop]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float4 tc = s_disFeat[ly + dy][lx + dx];
+                float4 sc = g_targCol.SampleLevel(g_linearClamp, PixelToUv(float2(p + int2(dx, dy)) + v, g_invDims), 0.0f);
+                float  w  = exp(-ColorDiffYCoCg(centerT.rgb, tc.rgb) * 11.0f);
+                colEdgSum += w * (ColorDiffYCoCg(tc.rgb, sc.rgb) + 0.14f * abs(tc.w - sc.w));
+                wSum      += w;
             }
-            costSum += w * tapC;
-            wSum    += w;
         }
+        result = 0.85f * (colEdgSum / max(wSum, 1e-5f)) + oobPenalty;
+    } else {
+        float2 h  = 0.5f * (v - round(v));
+        float2 vT = -h;
+        float2 vS = v - h;
+
+        float4 centerT  = g_tmplCol.SampleLevel(g_linearClamp, PixelToUv(float2(p) + vT, g_invDims), 0.0f);
+        float4 scCenter = g_targCol.SampleLevel(g_linearClamp, PixelToUv(float2(p) + vS, g_invDims), 0.0f);
+        float  tauT     = max(0.010f, 0.015f * centerT.x);
+        float  tauS     = max(0.010f, 0.015f * scCenter.x);
+
+        float colEdgSum = 2.0f * (ColorDiffYCoCg(centerT.rgb, scCenter.rgb) + 0.14f * abs(centerT.w - scCenter.w));
+        float wSum      = 2.0f;
+        float cenSum    = 0.0f;
+        float cenWSum   = 0.0f;
+        [loop]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [loop]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                float2 qf = float2(p + int2(dx, dy));
+                float4 tc = g_tmplCol.SampleLevel(g_linearClamp, PixelToUv(qf + vT, g_invDims), 0.0f);
+                float4 sc = g_targCol.SampleLevel(g_linearClamp, PixelToUv(qf + vS, g_invDims), 0.0f);
+
+                float w    = exp(-ColorDiffYCoCg(centerT.rgb, tc.rgb) * 11.0f);
+                float colD = ColorDiffYCoCg(tc.rgb, sc.rgb);
+                float edgD = abs(tc.w - sc.w);
+                colEdgSum += w * (colD + 0.14f * edgD);
+                wSum      += w;
+
+                float cw = max(0.25f, w);
+                float st = (tc.x > centerT.x + tauT) ? 1.0f : ((tc.x < centerT.x - tauT) ? -1.0f : 0.0f);
+                float ss = (sc.x > scCenter.x + tauS) ? 1.0f : ((sc.x < scCenter.x - tauS) ? -1.0f : 0.0f);
+                cenSum  += cw * (abs(st - ss) * 0.5f);
+                cenWSum += cw;
+            }
+        }
+        float colEdgAvg = colEdgSum / max(wSum, 1e-5f);
+        float cenAvg    = cenSum / max(cenWSum, 1e-5f);
+        result = 0.45f * cenAvg + 0.55f * colEdgAvg + oobPenalty;
     }
-    return costSum / max(wSum, 1e-5f) + oobPenalty;
+    return result;
 }
 
 [numthreads(8, 8, 1)]
@@ -337,7 +424,8 @@ void CS_DisRefine(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi
     if (g_useTemporal != 0u && g_frameMeta[1].sceneCutFlag == 0u) {
         float2 tv = SanitizeFlow(g_temporalFlow.Load(int3(p, 0)));
         if (dot(tv, tv) > 1e-6f && dot(tv - initV, tv - initV) > 1e-4f) {
-            float tc = EvalDisPatchCostLds(p, lx, ly, tv);
+            float tempSmooth = (g_levelIndex >= 3u) ? (0.0025f * min(length(tv - initV), 4.0f)) : 0.0f;
+            float tc = EvalDisPatchCostLds(p, lx, ly, tv) + tempSmooth;
             if (tc < initC) {
                 initC = tc;
                 initV = tv;
@@ -382,13 +470,14 @@ void CS_DisRefine(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi
     float2 sumWGradCo = float2(0.0f, 0.0f);
     float2 sumWGradCg = float2(0.0f, 0.0f);
 
+    float gnColScale = (g_levelIndex >= 3u) ? 12.0f : 7.0f;
     [loop]
     for (int k = 0; k < 13; ++k) {
         int2 off = kDisStar13[k];
         int  tx  = lx + off.x;
         int  ty  = ly + off.y;
         float3 c = s_disFeat[ty][tx].rgb;
-        float  w = exp(-(ColorDiffYCoCg(c, centerYcc) * 7.0f + 0.18f * float(off.x * off.x + off.y * off.y)));
+        float  w = exp(-(ColorDiffYCoCg(c, centerYcc) * gnColScale + 0.18f * float(off.x * off.x + off.y * off.y)));
         wSum += w;
 
         float3 gx = 0.5f * (s_disFeat[ty][tx + 1].rgb - s_disFeat[ty][tx - 1].rgb);
@@ -428,7 +517,7 @@ void CS_DisRefine(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi
                 int  tx  = lx + off.x;
                 int  ty  = ly + off.y;
                 float3 c = s_disFeat[ty][tx].rgb;
-                float  w = exp(-(ColorDiffYCoCg(c, centerYcc) * 7.0f + 0.18f * float(off.x * off.x + off.y * off.y)));
+                float  w = exp(-(ColorDiffYCoCg(c, centerYcc) * gnColScale + 0.18f * float(off.x * off.x + off.y * off.y)));
                 if (w < 0.02f) continue;
                 float3 gx = 0.5f * (s_disFeat[ty][tx + 1].rgb - s_disFeat[ty][tx - 1].rgb);
                 float3 gy = 0.5f * (s_disFeat[ty + 1][tx].rgb - s_disFeat[ty - 1][tx].rgb);
@@ -505,7 +594,11 @@ void CS_DisRefine(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi
 
     float2 finalV = v;
     float  finalE = errRef;
-    if (errInit <= finalE + 0.00015f) {
+    bool   flatStaticCoarse = (g_levelIndex >= 3u) && initIsZero && (texMask < 0.30f) && (errInit < 0.035f);
+    bool   flatStaticFine   = (g_levelIndex <= 2u) && initIsZero && (texMask < 0.15f) && (errInit < 0.012f);
+    if (errInit <= finalE + 0.00015f
+        || (flatStaticCoarse && (finalE + 0.012f >= errInit || finalE >= 0.50f * errInit))
+        || (flatStaticFine   && (finalE + 0.005f >= errInit))) {
         finalE = errInit;
         finalV = initV;
     }
@@ -528,8 +621,6 @@ void CS_DisRefine(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint gi
         finalV = float2(0.0f, 0.0f);
     } else if (!isMonotonic && texMask > 0.20f) {
         if (panActive > 0.5f && effFlick <= 0.008f) {
-            // During active camera pan, ONLY snap back to (0,0) when static is genuinely static
-            // and strictly beats motion (protects crisp static HUD while preventing pan holes!).
             if (errZero < 0.045f && errZero + 0.0035f < finalE && finalE > errZero * 1.18f) {
                 finalV = float2(0.0f, 0.0f);
             }
@@ -663,11 +754,15 @@ void CS_DisConsistencyFill(uint3 dtid : SV_DispatchThreadID) {
 
     float conf = saturate(fbConf * photoConf * (0.40f + 0.60f * uniqueness) * (0.28f + 0.72f * aperture));
 
-    // 5. Background-biased 8-direction hole filling for disoccluded/OOB pixels.
+    // 5. Aperture-weighted & photometrically-guarded 8-direction hole filling for disoccluded/OOB pixels.
+    // On in-bounds 1D-aperture stripes with valid original match (matchErr < 0.08), never let symmetric
+    // (0,0) or wrong-cycle aliases overwrite valid flow (prevents FB amplification on periodic stairs!).
     float2 outV = vBwd;
     if (disocc > 0.55f) {
+        bool   guard1D   = (!oob) && (aperture < 0.40f) && (matchErr < 0.08f);
         float  bestScore = -1.0f;
         float2 bestFill  = vBwd;
+        float  bestFillE = 1.0f;
         [loop]
         for (int dir = 0; dir < 8; ++dir) {
             int2 stepDir = kFillDirs8[dir];
@@ -690,21 +785,56 @@ void CS_DisConsistencyFill(uint3 dtid : SV_DispatchThreadID) {
                     qValid = (qErrSq <= qThr);
                 }
                 if (qValid) {
-                    float3 qCol = g_currCol.Load(int3(q, 0)).rgb;
-                    float colSim = exp(-ColorDiffYCoCg(cCurr.rgb, qCol) * 10.0f);
-                    // Color-guided distance fill (no zero-cloning bgBias that favors (0,0) holes 4x over motion!).
-                    float distW  = 1.0f / (1.0f + 0.08f * float(r));
-                    float score  = colSim * distW;
+                    float3 qCol   = g_currCol.Load(int3(q, 0)).rgb;
+                    float  colSim = exp(-ColorDiffYCoCg(cCurr.rgb, qCol) * 10.0f);
+                    float  distW  = 1.0f / (1.0f + 0.08f * float(r));
+
+                    // Local 2D cornerness weight at donor q so 2D corners beat 1D-drifted/aliased donors.
+                    float3 qGx = 0.5f * (g_currCol.Load(int3(clamp(q + int2( 1, 0), int2(0, 0), maxC), 0)).rgb
+                                       - g_currCol.Load(int3(clamp(q + int2(-1, 0), int2(0, 0), maxC), 0)).rgb);
+                    float3 qGy = 0.5f * (g_currCol.Load(int3(clamp(q + int2( 0, 1), int2(0, 0), maxC), 0)).rgb
+                                       - g_currCol.Load(int3(clamp(q + int2( 0,-1), int2(0, 0), maxC), 0)).rgb);
+                    float qJxx = qGx.x * qGx.x + 0.5f * (qGx.y * qGx.y + qGx.z * qGx.z);
+                    float qJyy = qGy.x * qGy.x + 0.5f * (qGy.y * qGy.y + qGy.z * qGy.z);
+                    float qJxy = qGx.x * qGy.x + 0.5f * (qGx.y * qGy.y + qGx.z * qGy.z);
+                    float qL1, qL2, qAp;
+                    StructureTensorAperture(qJxx, qJyy, qJxy, qL1, qL2, qAp);
+
+                    float score = colSim * distW * (0.35f + 0.65f * qAp);
+                    float qFE   = 0.0f;
+                    if (guard1D) {
+                        float2 candPrev = float2(p) + qv;
+                        if (!IsInsideBounds(candPrev, float2(g_dims))) {
+                            score = 0.0f;
+                        } else {
+                            float3 cP = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(candPrev, g_invDims), 0.0f).rgb;
+                            uint   cN = g_prevCen.Load(int3(clamp(int2(round(candPrev)), int2(0, 0), maxC), 0));
+                            qFE       = 0.55f * ColorDiffYCoCg(cCurr.rgb, cP) + 0.45f * CensusDistanceNorm(cenC, cN);
+                            score    *= exp(-8.0f * qFE);
+                            if (dot(qv, qv) < 0.25f && dot(vBwd, vBwd) > 2.25f) {
+                                score *= 0.25f;
+                            }
+                        }
+                    }
                     if (score > bestScore) {
                         bestScore = score;
                         bestFill  = qv;
+                        bestFillE = qFE;
                     }
                     break;
                 }
             }
         }
         if (bestScore > 0.0f) {
-            outV = bestFill;
+            if (guard1D) {
+                bool zeroOverMoving = (dot(bestFill, bestFill) < 0.25f) && (dot(vBwd, vBwd) > 2.25f);
+                bool acceptFill = zeroOverMoving ? (bestFillE + 0.015f < matchErr) : (bestFillE <= matchErr + 0.010f);
+                if (acceptFill) {
+                    outV = bestFill;
+                }
+            } else {
+                outV = bestFill;
+            }
         }
     }
 

@@ -660,7 +660,24 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     bool  boundedStatic2 = (!prev2Valid) || (diff2Y < 0.048f);
     bool  hasMovingBg    = (bgMaxMag > 1.5f && bgMovingCnt >= 2u) || (globalMag > 2.0f);
 
-    bool pan1DStripeTie      = (panActive > 0.5f) && (globalMag < 5.5f) && (coarseAux.a < 0.32f) && (coarsePhotoR <= zeroRes + 0.012f);
+    // Lift globalMag<5.5 cap on pan1DStripeTie for V~=P periodic stripes ONLY when p+globalMv matches
+    // (eGlob<0.025) AND half-step p+0.5*globalMv hits opposite stripe phase (eHalfGlob>0.045) —
+    // strictly distinguishes moving V~=P periodic stripes from both 2D HUD (fails eGlob) and
+    // parallel static 1D HUD borders (constant along tangent -> eHalfGlob~=0)!
+    bool periodicFullP = false;
+    if (panActive > 0.5f && globalMag >= 5.5f && localEdge > 0.035f && coarseAux.a < 0.40f
+        && staticCoarseCnt == 0u && vOutLen > 0.50f * globalMag
+        && diff0 < 0.032f && coarsePhotoR <= zeroRes + 0.015f) {
+        float2 gP1 = float2(p) + globalMv;
+        float2 gPh = float2(p) + 0.5f * globalMv;
+        if (IsInsideBounds(gP1, float2(g_fullDims)) && IsInsideBounds(gPh, float2(g_fullDims))) {
+            float eG1 = ColorDiffYCoCg(currFeat.rgb, g_prevL0.SampleLevel(g_linearClamp, PixelToUv(gP1, g_invFullDims), 0.0f).rgb);
+            float eGh = ColorDiffYCoCg(currFeat.rgb, g_prevL0.SampleLevel(g_linearClamp, PixelToUv(gPh, g_invFullDims), 0.0f).rgb);
+            periodicFullP = (eG1 < 0.025f) && (eGh > 0.045f);
+        }
+    }
+
+    bool pan1DStripeTie      = (panActive > 0.5f) && ((globalMag < 5.5f) || periodicFullP) && (coarseAux.a < 0.38f) && (coarsePhotoR <= zeroRes + 0.012f);
     bool crispStaticEdgeTie  = (localEdge > 0.16f) && (diff0 < 0.004f) && (!prev2Valid || diff2Y < 0.004f)
                             && (globalMag > 2.5f) && (!pan1DStripeTie) && (coarsePhotoR + 0.002f >= zeroRes)
                             && (staticCoarseCnt >= 2u || length(vOut - globalMv) > 2.0f);
@@ -739,12 +756,14 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             float  eGlob = ColorDiffYCoCg(currFeat.rgb, gSamp.rgb);
             bool   rescueBetter = (diff0 > 0.004f) && (eGlob + 0.0020f < diff0);
             bool   rescue1DTie  = false;
-            bool   allow1DTie   = (diff0 > 0.004f) || (localEdge > 0.025f && bgMovingCnt >= 1u);
-            if (!rescueBetter && allow1DTie && coarseAux.a < 0.32f && eGlob <= diff0 + 0.0020f && eGlob < 0.020f) {
+            bool   allow1DTie   = (diff0 > 0.004f) || (localEdge > 0.025f && bgMovingCnt >= 1u) || periodicFullP;
+            float  eGlobCap     = periodicFullP ? 0.025f : 0.020f;
+            float  eGlobSlack   = periodicFullP ? 0.0060f : 0.0020f;
+            if (!rescueBetter && allow1DTie && coarseAux.a < 0.38f && eGlob <= diff0 + eGlobSlack && eGlob < eGlobCap) {
                 float2 gPrev2 = float2(p) + 2.0f * globalMv;
                 if (IsInsideBounds(gPrev2, float2(g_fullDims))) {
                     float3 gS2 = g_prevL0.SampleLevel(g_linearClamp, PixelToUv(gPrev2, g_invFullDims), 0.0f).rgb;
-                    rescue1DTie = (ColorDiffYCoCg(currFeat.rgb, gS2) < 0.020f);
+                    rescue1DTie = (ColorDiffYCoCg(currFeat.rgb, gS2) < eGlobCap);
                 }
             }
             if (rescueBetter || rescue1DTie) {

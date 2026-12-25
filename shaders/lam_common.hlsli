@@ -97,7 +97,9 @@ void StructureTensorAperture(float jxx, float jyy, float jxy, out float lambda1,
     lambda2 = max(0.0f, 0.5f * (trace - disc));
 
     float edgeRel   = saturate(lambda1 / (lambda1 + 0.0010f));
-    float cornerRel = saturate(lambda2 / (lambda2 + 0.00025f));
+    // Include anisotropy ratio term (0.08*lambda1) so high-contrast 1D periodic stripes (lambda1>>lambda2)
+    // are not misclassified as 2D corners by tiny tangential noise/tilt, while true 2D corners stay >=0.75!
+    float cornerRel = saturate(lambda2 / (lambda2 + 0.00025f + 0.08f * lambda1));
     apertureScore   = 0.30f * edgeRel + 0.70f * cornerRel;
 }
 

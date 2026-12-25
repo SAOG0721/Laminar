@@ -38,6 +38,9 @@ DEFAULT_LAMINAR_CLI = Path(__file__).resolve().parent.parent / "build" / "bin" /
 
 # Canonical display order for method families in reports and charts
 FAMILY_ORDER: Tuple[str, ...] = (
+    "Laminar v0.5.0 (DIS++)",
+    "Laminar v0.5.0 (CPM)",
+    "Laminar v0.5.0 (CPM-LK)",
     "Laminar v0.4.1 (DIS++)",
     "Laminar v0.4.1 (CPM)",
     "Laminar v0.4.1 (CPM-LK)",
@@ -61,6 +64,9 @@ FAMILY_ORDER: Tuple[str, ...] = (
 )
 
 FAMILY_LABELS_ZH: Dict[str, str] = {
+    "Laminar v0.5.0 (DIS++)": "Laminar v0.5.0 (DIS++)",
+    "Laminar v0.5.0 (CPM)": "Laminar v0.5.0 (CPM)",
+    "Laminar v0.5.0 (CPM-LK)": "Laminar v0.5.0 (CPM-LK)",
     "Laminar v0.4.1 (DIS++)": "Laminar v0.4.1 (DIS++)",
     "Laminar v0.4.1 (CPM)": "Laminar v0.4.1 (CPM)",
     "Laminar v0.4.1 (CPM-LK)": "Laminar v0.4.1 (CPM-LK)",
@@ -99,6 +105,12 @@ def get_method_family(method_name: str) -> str:
         return "Laminar v0.2 (CPM-LK)"
     if name.startswith("laminar_v02_cpm_"):
         return "Laminar v0.2 (CPM)"
+    if name.startswith("laminar_v050_dis_pp_"):
+        return "Laminar v0.5.0 (DIS++)"
+    if name.startswith("laminar_v050_cpm_lk_"):
+        return "Laminar v0.5.0 (CPM-LK)"
+    if name.startswith("laminar_v050_cpm_"):
+        return "Laminar v0.5.0 (CPM)"
     if name.startswith("laminar_v041_dis_pp_"):
         return "Laminar v0.4.1 (DIS++)"
     if name.startswith("laminar_v041_cpm_lk_"):
@@ -134,7 +146,7 @@ def get_family_label_zh(family: str) -> str:
 
 
 def get_laminar_version(method_name: str) -> Optional[str]:
-    """Return 'v01', 'v02', 'v03', 'v04', or 'v041' for Laminar method identifiers, else None."""
+    """Return 'v01', 'v02', 'v03', 'v04', 'v041', or 'v050' for Laminar method identifiers, else None."""
     name = method_name.strip().lower()
     if not name.startswith("laminar_"):
         return None
@@ -142,6 +154,8 @@ def get_laminar_version(method_name: str) -> Optional[str]:
         return "v01"
     if name.startswith("laminar_v02_"):
         return "v02"
+    if name.startswith("laminar_v050_"):
+        return "v050"
     if name.startswith("laminar_v041_"):
         return "v041"
     if name.startswith("laminar_v04_"):
@@ -171,6 +185,7 @@ def is_laminar_v03(method_name: str) -> bool:
         and not name.startswith("laminar_v02_")
         and not name.startswith("laminar_v04_")
         and not name.startswith("laminar_v041_")
+        and not name.startswith("laminar_v050_")
     )
 
 
@@ -184,10 +199,15 @@ def is_laminar_v041(method_name: str) -> bool:
     return method_name.strip().lower().startswith("laminar_v041_")
 
 
+def is_laminar_v050(method_name: str) -> bool:
+    """Return True if method_name represents a Laminar v0.5.0 method."""
+    return method_name.strip().lower().startswith("laminar_v050_")
+
+
 def get_laminar_version_and_variant(method_name: str) -> Optional[Tuple[str, str]]:
     """Return (version, '<backend>_<preset>') for Laminar methods to pair version trajectories.
 
-    Supports explicit `laminar_v01_*`, `laminar_v02_*`, `laminar_v03_*`, `laminar_v04_*`, `laminar_v041_*`.
+    Supports explicit `laminar_v01_*`, `laminar_v02_*`, `laminar_v03_*`, `laminar_v04_*`, `laminar_v041_*`, `laminar_v050_*`.
     Unversioned `laminar_<backend>_<preset>` is normalized to `'v03'`.
     """
     name = method_name.strip().lower()
@@ -199,6 +219,9 @@ def get_laminar_version_and_variant(method_name: str) -> Optional[Tuple[str, str
     elif name.startswith("laminar_v02_"):
         ver = "v02"
         rest = name[len("laminar_v02_") :]
+    elif name.startswith("laminar_v050_"):
+        ver = "v050"
+        rest = name[len("laminar_v050_") :]
     elif name.startswith("laminar_v041_"):
         ver = "v041"
         rest = name[len("laminar_v041_") :]
@@ -670,11 +693,11 @@ class LaminarRunner(ExternalCliRunner):
 
 
 def parse_laminar_method_spec(method_name: str) -> Optional[Tuple[str, str]]:
-    """Parse 'laminar_[v01_|v02_|v03_|v04_|v041_]<backend>_<preset>' -> (backend, preset) or None."""
+    """Parse 'laminar_[v01_|v02_|v03_|v04_|v041_|v050_]<backend>_<preset>' -> (backend, preset) or None."""
     if not method_name.startswith("laminar_"):
         return None
     rest = method_name[len("laminar_") :]
-    for vprefix in ("v01_", "v02_", "v03_", "v041_", "v04_"):
+    for vprefix in ("v01_", "v02_", "v03_", "v050_", "v041_", "v04_"):
         if rest.startswith(vprefix):
             rest = rest[len(vprefix) :]
             break
@@ -686,21 +709,21 @@ def parse_laminar_method_spec(method_name: str) -> Optional[Tuple[str, str]]:
                 return backend, preset
     raise ValueError(
         f"Invalid Laminar method spec '{method_name}'. "
-        f"Use laminar_[v01_|v02_|v03_|v04_]<{'|'.join(LaminarRunner.VALID_BACKENDS)}>_<{'|'.join(LaminarRunner.VALID_PRESETS)}>."
+        f"Use laminar_[v01_|v02_|v03_|v04_|v041_|v050_]<{'|'.join(LaminarRunner.VALID_BACKENDS)}>_<{'|'.join(LaminarRunner.VALID_PRESETS)}>."
     )
 
 
 def normalize_versioned_laminar_method_name(method_name: str, version: str) -> str:
     """Normalize a method name supplied under --v01-methods / --v02-methods into `laminar_<ver>_<backend>_<preset>`."""
     ver = version.strip().lower()
-    if ver not in ("v01", "v02", "v03", "v04", "v041"):
-        raise ValueError(f"Unsupported Laminar version tag '{version}'; expected v01, v02, v03, v04, or v041.")
+    if ver not in ("v01", "v02", "v03", "v04", "v041", "v050"):
+        raise ValueError(f"Unsupported Laminar version tag '{version}'; expected v01, v02, v03, v04, v041, or v050.")
     name = method_name.strip()
     target_prefix = f"laminar_{ver}_"
     if name.startswith(target_prefix):
         parse_laminar_method_spec(name)
         return name
-    for other in ("laminar_v01_", "laminar_v02_", "laminar_v03_", "laminar_v041_", "laminar_v04_", "laminar_"):
+    for other in ("laminar_v01_", "laminar_v02_", "laminar_v03_", "laminar_v050_", "laminar_v041_", "laminar_v04_", "laminar_"):
         if name.startswith(other):
             candidate = target_prefix + name[len(other) :]
             parse_laminar_method_spec(candidate)

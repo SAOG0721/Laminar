@@ -16,6 +16,7 @@ cbuffer PrepConstants : register(b0) {
     uint   g_forceReset;
     uint   g_hasPrev2;
     uint   g_writeCensus;   // 1 to emit 32-bit Ternary Census (0 skips unused L1 census)
+    float  g_aaOffset;      // 0.75f = separable [1,3,3,1]/8 Binomial AA; 0.50f = 2x2 box
 };
 
 SamplerState g_linearClamp : register(s0);
@@ -87,10 +88,11 @@ float3 SampleAntialiasedParent(int2 dstCoord) {
     float2 minP = float2(0.5f, 0.5f);
     float2 maxP = float2(g_srcDims) - float2(0.5f, 0.5f);
 
-    float3 c0 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2(-0.5f, -0.5f), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
-    float3 c1 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2( 0.5f, -0.5f), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
-    float3 c2 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2(-0.5f,  0.5f), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
-    float3 c3 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2( 0.5f,  0.5f), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
+    float  off = (g_aaOffset > 0.1f) ? g_aaOffset : 0.75f;
+    float3 c0 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2(-off, -off), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
+    float3 c1 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2( off, -off), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
+    float3 c2 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2(-off,  off), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
+    float3 c3 = g_srcFeatureCol.SampleLevel(g_linearClamp, clamp(srcCenter + float2( off,  off), minP, maxP) * g_invSrcTexDims, 0.0f).rgb;
     return 0.25f * (c0 + c1 + c2 + c3);
 }
 

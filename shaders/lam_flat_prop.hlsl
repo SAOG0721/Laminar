@@ -22,7 +22,7 @@ cbuffer FlatPropConstants : register(b0) {
     uint2  g_fwdDims;
     float2 g_toFwdScale; // float2(g_fwdDims) / float2(g_dims)
     uint   g_numLdsIters;// Number of 1px LDS wavefront steps per dispatch (e.g. 8)
-    uint   g_passFlags;  // bit0: initWeights, bit1: inlineL3Aux (no g_auxIn read)
+    uint   g_passFlags;  // bit0: initWeights, bit1: inlineCoarseAux, bit2: enable1DStripeMode
     uint   g_hasForward;
     uint   g_hasPrev2;
 };
@@ -87,8 +87,9 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         return;
     }
 
-    const bool initWeights = (g_passFlags & 1u) != 0u;
-    const bool inlineL3Aux = (g_passFlags & 2u) != 0u;
+    const bool initWeights      = (g_passFlags & 1u) != 0u;
+    const bool inlineL3Aux      = (g_passFlags & 2u) != 0u;
+    const bool enable1DStripe   = (g_passFlags & 4u) != 0u;
     const float prevGSpd   = (g_frameMeta[1].sceneCutFlag == 0u)
         ? length(SanitizeFlow(float2(g_frameMeta[1].globalMvX, g_frameMeta[1].globalMvY)))
         : 0.0f;
@@ -132,10 +133,9 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     float  origW = s_fpW[ly][lx];
     float3 curC  = s_fpCol[ly][lx];
 
-    // Coarse L3 inline seed weight computation directly from LDS 18x18 color tile
-    // (zero extra auxL3 texture allocation, zero OOB LDS access, strict 2D corner anchors!).
-    if (initWeights && inlineL3Aux) {
-        float wInline = 0.0f;
+    // Coarse inline LDS 2x2-averaged structure tensor (needed on inlineCoarseAux init AND on 1D-stripe passes).
+    float apCoarse = 0.0f;
+    if ((initWeights && inlineL3Aux) || enable1DStripe) {
         if (uPos.x < g_dims.x && uPos.y < g_dims.y) {
             float jxx = 0.0f, jyy = 0.0f, jxy = 0.0f;
             [unroll]
@@ -157,19 +157,28 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             jyy *= 0.25f;
             jxy *= 0.25f;
 
-            float l1, l2, apL3;
-            StructureTensorAperture(jxx, jyy, jxy, l1, l2, apL3);
+            float l1, l2;
+            StructureTensorAperture(jxx, jyy, jxy, l1, l2, apCoarse);
+        }
+    }
 
+    // Coarse L4/L3 inline seed weight computation directly from LDS 18x18 color tile
+    // (zero extra auxL3/L4 texture allocation, strict 2D corner anchors!).
+    if (initWeights && inlineL3Aux) {
+        float wInline = 0.0f;
+        if (uPos.x < g_dims.x && uPos.y < g_dims.y) {
             float2 prevPos = float2(uPos) + origV;
             if (IsInsideBounds(prevPos, float2(g_dims))) {
                 float3 pWarp    = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(prevPos, g_invDims), 0.0f).rgb;
                 float  matchErr = ColorDiffYCoCg(curC, pWarp);
                 float  photoC   = exp(-5.5f * matchErr);
-                float  cornerS  = smoothstep(0.42f, 0.70f, apL3);
+                float  cornerS  = smoothstep(0.45f, 0.72f, apCoarse);
                 float  anchorR  = cornerS * photoC;
                 float  diff0    = ColorDiffYCoCg(curC, g_prevCol.Load(int3(uPos, 0)).rgb);
                 float  motEvid  = smoothstep(0.032f, 0.095f, diff0) * saturate(1.0f - matchErr * 9.0f);
-                wInline = saturate(max(anchorR, 0.34f * motEvid));
+                // Keep 1D stripe pixels low seed weight (<=0.117) so 2D corner waves cross 50+ stripes!
+                float  motScale = (enable1DStripe && apCoarse >= 0.11f && apCoarse < 0.44f) ? 0.18f : 0.34f;
+                wInline = saturate(max(anchorR, motScale * motEvid));
                 wInline = (wInline > 0.44f) ? max(wInline, 0.55f) : (wInline * 0.65f);
                 if (highFlicker && dot(origV, origV) < 0.04f) {
                     wInline = max(wInline, 0.65f);
@@ -186,18 +195,21 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
 
     static const int2 kDir4[4] = { int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1) };
 
-    // Hoist static 4-direction color edgeStop * 0.992 weights into a scalar float4 (ZERO indexableTemp spill!)
-    // OUT of the 8-iter LDS loop (cuts 32 exp() + 32 ColorDiffYCoCg() -> 4 exp() per thread!).
+    // Hoist static 4-direction color edgeStop * 0.992 weights into a scalar float4 (ZERO indexableTemp spill!).
+    // On topL (enable1DStripe), propagate ONLY across 1D-stripe pixels (0.11 <= ap < 0.44) — leave flat sky/HUD
+    // interiors (ap < 0.11) untouched at topL so opposite-moving FG objects cannot flood flat skies (handled at L3/L2)!
+    bool   is1DStripe   = enable1DStripe && (origW < 0.50f) && (apCoarse >= 0.11f) && (apCoarse < 0.44f);
+    float  stripeCrossW = is1DStripe ? 0.975f : 0.0f;
     float4 edgeW = float4(0.0f, 0.0f, 0.0f, 0.0f);
-    if (origW < 0.50f) {
+    if (origW < 0.50f && (!enable1DStripe || is1DStripe)) {
         float cs0 = ColorDiffYCoCg(curC, s_fpCol[ly][lx - 1]);
         float cs1 = ColorDiffYCoCg(curC, s_fpCol[ly][lx + 1]);
         float cs2 = ColorDiffYCoCg(curC, s_fpCol[ly - 1][lx]);
         float cs3 = ColorDiffYCoCg(curC, s_fpCol[ly + 1][lx]);
-        edgeW.x = (cs0 > 0.070f) ? 0.0f : (0.992f * exp(-cs0 * 36.0f));
-        edgeW.y = (cs1 > 0.070f) ? 0.0f : (0.992f * exp(-cs1 * 36.0f));
-        edgeW.z = (cs2 > 0.070f) ? 0.0f : (0.992f * exp(-cs2 * 36.0f));
-        edgeW.w = (cs3 > 0.070f) ? 0.0f : (0.992f * exp(-cs3 * 36.0f));
+        edgeW.x = (cs0 > 0.070f) ? stripeCrossW : (0.992f * exp(-cs0 * 36.0f));
+        edgeW.y = (cs1 > 0.070f) ? stripeCrossW : (0.992f * exp(-cs1 * 36.0f));
+        edgeW.z = (cs2 > 0.070f) ? stripeCrossW : (0.992f * exp(-cs2 * 36.0f));
+        edgeW.w = (cs3 > 0.070f) ? stripeCrossW : (0.992f * exp(-cs3 * 36.0f));
     }
 
     // Pure-LDS 1-pixel-step geodesic wavefront iterations (0 global traffic inside loop!).
@@ -242,16 +254,82 @@ void CS_FlatPropTile(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         return;
     }
 
-    // Single end-of-dispatch photometric verification gate (rejects any cross-HUD leak!).
+    // Single end-of-dispatch photometric verification gate (rejects any cross-HUD or cross-object leak!).
     if (origW < 0.50f && curW > origW + 0.002f && dot(curV - origV, curV - origV) > 0.04f) {
         float2 fp = float2(uPos);
-        float3 sOrig = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + origV, g_invDims), 0.0f).rgb;
-        float3 sProp = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + curV,  g_invDims), 0.0f).rgb;
-        float  eOrig = ColorDiffYCoCg(curC, sOrig);
-        float  eProp = ColorDiffYCoCg(curC, sProp);
-        if (eProp > eOrig + 0.024f) {
-            curV = origV;
-            curW = origW;
+        if (is1DStripe) {
+            if (!IsInsideBounds(fp + curV, float2(g_dims))) {
+                curV = origV;
+                curW = origW;
+            } else {
+                // Symmetric half-fractional 5-tap cross check (T(q-h) vs S(q+v-h)): equal bilinear MTF on
+                // fractional 2D-corner waves and integer-quantized slides, rejecting cross-object/HUD leaks!
+                float2 hO  = 0.5f * (origV - round(origV));
+                int    sxO = (hO.x > 0.0f) ? -1 : 1;
+                int    syO = (hO.y > 0.0f) ? -1 : 1;
+                float  wxO = abs(hO.x), wyO = abs(hO.y);
+                float2 vOS = origV - hO;
+
+                float2 hP  = 0.5f * (curV - round(curV));
+                int    sxP = (hP.x > 0.0f) ? -1 : 1;
+                int    syP = (hP.y > 0.0f) ? -1 : 1;
+                float  wxP = abs(hP.x), wyP = abs(hP.y);
+                float2 vPS = curV - hP;
+
+                float3 tO0 = lerp(lerp(curC, s_fpCol[ly][lx + sxO], wxO), lerp(s_fpCol[ly + syO][lx], s_fpCol[ly + syO][lx + sxO], wxO), wyO);
+                float3 tP0 = lerp(lerp(curC, s_fpCol[ly][lx + sxP], wxP), lerp(s_fpCol[ly + syP][lx], s_fpCol[ly + syP][lx + sxP], wxP), wyP);
+                float  eOrig0 = ColorDiffYCoCg(tO0, g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + vOS, g_invDims), 0.0f).rgb);
+                float  eProp0 = ColorDiffYCoCg(tP0, g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + vPS, g_invDims), 0.0f).rgb);
+                float  eOrig5 = 2.0f * eOrig0;
+                float  eProp5 = 2.0f * eProp0;
+                [loop]
+                for (int d5 = 0; d5 < 4; ++d5) {
+                    int2   off = kDir4[d5];
+                    int    nx  = lx + off.x;
+                    int    ny  = ly + off.y;
+                    int    nxO = clamp(nx + sxO, 0, 17), nyO = clamp(ny + syO, 0, 17);
+                    int    nxP = clamp(nx + sxP, 0, 17), nyP = clamp(ny + syP, 0, 17);
+                    float3 cNO = lerp(lerp(s_fpCol[ny][nx], s_fpCol[ny][nxO], wxO), lerp(s_fpCol[nyO][nx], s_fpCol[nyO][nxO], wxO), wyO);
+                    float3 cNP = lerp(lerp(s_fpCol[ny][nx], s_fpCol[ny][nxP], wxP), lerp(s_fpCol[nyP][nx], s_fpCol[nyP][nxP], wxP), wyP);
+                    eOrig5 += ColorDiffYCoCg(cNO, g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + float2(off) + vOS, g_invDims), 0.0f).rgb);
+                    eProp5 += ColorDiffYCoCg(cNP, g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + float2(off) + vPS, g_invDims), 0.0f).rgb);
+                }
+                eOrig5 *= (1.0f / 6.0f);
+                eProp5 *= (1.0f / 6.0f);
+
+                float diff0 = ColorDiffYCoCg(curC, g_prevCol.Load(int3(uPos, 0)).rgb);
+                // True-periodicity check distinguishes V~=P periodic stripes (matches at +P AND -P,
+                // opposite phase at +0.5*P) from BOTH parallel static 1D HUD borders (eHalf~=0) AND
+                // non-periodic static HUD box borders (fails -P or +P)!
+                bool  periodicVeqP = false;
+                if (diff0 < 0.018f && dot(curV, curV) > 0.25f && eProp0 < 0.025f && eProp5 < 0.025f) {
+                    float2 halfPos = fp + 0.5f * curV;
+                    float2 negPos  = fp - curV;
+                    if (IsInsideBounds(halfPos, float2(g_dims)) && IsInsideBounds(negPos, float2(g_dims))) {
+                        float3 sHalf = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(halfPos, g_invDims), 0.0f).rgb;
+                        float3 sNeg  = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(negPos,  g_invDims), 0.0f).rgb;
+                        periodicVeqP = (ColorDiffYCoCg(curC, sHalf) > 0.045f) && (ColorDiffYCoCg(curC, sNeg) < 0.025f);
+                    }
+                }
+                bool  staticGuard = (diff0 < 0.018f) && (!periodicVeqP);
+                // Center pixel MUST also agree (eProp0 <= eOrig0 + 0.008) so moving background neighbors
+                // can NEVER outvote a static HUD border pixel in the 5-tap average!
+                bool  reject      = (eProp0 > eOrig0 + 0.008f)
+                                 || (staticGuard ? (eProp5 + 0.008f >= eOrig5 || eProp0 + 0.004f >= eOrig0) : (eProp5 > eOrig5 + 0.006f));
+                if (reject) {
+                    curV = origV;
+                    curW = origW;
+                }
+            }
+        } else {
+            float3 sOrig = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + origV, g_invDims), 0.0f).rgb;
+            float3 sProp = g_prevCol.SampleLevel(g_linearClamp, PixelToUv(fp + curV,  g_invDims), 0.0f).rgb;
+            float  eOrig = ColorDiffYCoCg(curC, sOrig);
+            float  eProp = ColorDiffYCoCg(curC, sProp);
+            if (eProp > eOrig + 0.024f) {
+                curV = origV;
+                curW = origW;
+            }
         }
     }
 
