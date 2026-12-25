@@ -28,8 +28,8 @@ template <typename T>
 concept HasAuxMaskSrv = requires(const T& v) { v.auxMaskSrv; };
 static_assert(!HasAuxMaskTexture<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskTexture");
 static_assert(!HasAuxMaskSrv<laminar::MotionPacketView>, "v0.3.1 must remove MotionPacketView::auxMaskSrv");
-static_assert(laminar::kVersionMajor == 0u && laminar::kVersionMinor == 4u && laminar::kVersionPatch == 0u,
-              "Expected Laminar v0.4.0 version constants");
+static_assert(laminar::kVersionMajor == 0u && laminar::kVersionMinor == 4u && laminar::kVersionPatch == 1u,
+              "Expected Laminar v0.4.1 version constants");
 
 using Microsoft::WRL::ComPtr;
 
@@ -1101,7 +1101,7 @@ bool Test3DRadialNoisyZeroHoleRate(ID3D11Device* dev, ID3D11DeviceContext* ctx, 
             for (uint32_t x = 0; x < W; ++x) {
                 float sx = float(x) - shiftX;
                 float sy = float(y) - shiftY;
-                // Dark low-contrast asphalt/concrete texture + per-frame 1.5% temporal noise
+                // Dark low-contrast pavement/concrete texture + per-frame 1.5% temporal noise
                 float n1 = ValueNoise2D(sx * 0.055f, sy * 0.055f, 131u);
                 float n2 = ValueNoise2D(sx * 0.16f,  sy * 0.16f,  257u);
                 float n3 = ValueNoise2D(sx * 0.38f,  sy * 0.38f,  389u);
@@ -1168,7 +1168,7 @@ bool TestDarkStaticTopBarDuringUiScroll(ID3D11Device* dev, ID3D11DeviceContext* 
     auto makeUiFrame = [&](int fIdx, std::vector<uint8_t>& rgba) {
         // Scrolling textured UI grid below y = 76 (+8 px right -> GT mv.x = -8.0)
         GenerateTexturedFrame(W, H, 8.0f * float(fIdx), 0.0f, 0.0f, 1200u + uint32_t(fIdx), rgba);
-        // Dark-blue static top header bar y in [0, 76) with static currency/tab icons (matching Asphalt garage UI)
+        // Dark-blue static top header bar y in [0, 76) with static currency/tab icons (dark static top bar during 2D UI scroll)
         for (uint32_t y = 0; y < 76u; ++y) {
             for (uint32_t x = 0; x < W; ++x) {
                 uint8_t r = 16, g = 24, b = 46;
@@ -1233,9 +1233,274 @@ bool TestDarkStaticTopBarDuringUiScroll(ID3D11Device* dev, ID3D11DeviceContext* 
     return (meanMag < 0.05) && (leakPct < 0.5) && (scrollEpe < 0.60);
 }
 
-// v0.4.0 determinism & version test: repeated runs on identical inputs must produce bit-identical FlowBackward.
+// v0.4.1 regression test (1): 1D opaque static HUD 2px borders under parallel pan (+14 px/f horizontal)
+// must lock cleanly (< 2% border leak > 0.25 px) across Balanced & Quality while moving BG tracks accurately.
+bool TestStatic1dHudBorderUnderParallelPan(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    const uint32_t W = 640;
+    const uint32_t H = 360;
+    const laminar::Backend checkBackends[2] = { laminar::Backend::DisPP, laminar::Backend::CpmLk };
+    const laminar::Preset  checkPresets[2]  = { laminar::Preset::Balanced, laminar::Preset::Quality };
+
+    double worstLeakPct = 0.0;
+    double worstBgEpe   = 0.0;
+    size_t totalNans    = 0;
+
+    for (auto backend : checkBackends) {
+        for (auto preset : checkPresets) {
+            laminar::Config cfg{};
+            cfg.width   = W;
+            cfg.height  = H;
+            cfg.backend = backend;
+            cfg.preset  = preset;
+
+            laminar::Engine engine;
+            if (!engine.Initialize(dev, ctx, cfg)) return false;
+
+            // Static opaque HUD panel x=[160..440), y=[120..176) (280x56) with crisp 2px bright solid borders
+            // and static internal status bars over purely horizontal parallel pan (+14 px/f -> GT BG mv = (-14, 0)).
+            const int bx0 = 160, bx1 = 440, by0 = 120, by1 = 176;
+            std::string err;
+            for (int f = 0; f < 5; ++f) {
+                std::vector<uint8_t> rgba;
+                GenerateTexturedFrame(W, H, 14.0f * float(f), 0.0f, 0.0f, 1400u + uint32_t(f), rgba);
+                for (int y = by0; y < by1; ++y) {
+                    for (int x = bx0; x < bx1; ++x) {
+                        bool border = (y < by0 + 2 || y >= by1 - 2 || x < bx0 + 2 || x >= bx1 - 2);
+                        bool hpBar  = (y >= by0 + 12 && y < by0 + 24 && x >= bx0 + 14 && x < bx1 - 36);
+                        bool mpBar  = (y >= by0 + 32 && y < by0 + 44 && x >= bx0 + 14 && x < bx1 - 72);
+                        size_t idx = (static_cast<size_t>(y) * W + size_t(x)) * 4u;
+                        if (border) {
+                            rgba[idx + 0] = 225u; rgba[idx + 1] = 235u; rgba[idx + 2] = 248u;
+                        } else if (hpBar) {
+                            rgba[idx + 0] = 212u; rgba[idx + 1] = 48u;  rgba[idx + 2] = 56u;
+                        } else if (mpBar) {
+                            rgba[idx + 0] = 48u;  rgba[idx + 1] = 148u; rgba[idx + 2] = 232u;
+                        } else {
+                            rgba[idx + 0] = 22u;  rgba[idx + 1] = 28u;  rgba[idx + 2] = 38u;
+                        }
+                        rgba[idx + 3] = 255u;
+                    }
+                }
+                ComPtr<ID3D11Texture2D> t;
+                ComPtr<ID3D11ShaderResourceView> s;
+                if (!laminar::io::CreateTextureFromRgba8(dev, W, H, rgba.data(), t.GetAddressOf(), s.GetAddressOf(), err)) return false;
+                laminar::FrameInput inp{};
+                inp.colorSrv = s.Get();
+                if (!engine.Execute(inp)) return false;
+            }
+
+            laminar::io::FlowImage bwd;
+            if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, engine.GetOutputView().flowBackwardTexture, bwd, err)) return false;
+
+            size_t borderLeak = 0, borderTotal = 0;
+            for (int y : { by0, by0 + 1, by1 - 2, by1 - 1 }) {
+                for (int x = bx0 + 4; x < bx1 - 4; ++x) {
+                    size_t i = static_cast<size_t>(y) * W + size_t(x);
+                    float vx = bwd.data[i * 2 + 0];
+                    float vy = bwd.data[i * 2 + 1];
+                    if (!std::isfinite(vx) || !std::isfinite(vy)) { totalNans++; continue; }
+                    if (std::hypot(vx, vy) > 0.25f) borderLeak++;
+                    borderTotal++;
+                }
+            }
+            for (int y = by0 + 4; y < by1 - 4; ++y) {
+                for (int x : { bx0, bx0 + 1, bx1 - 2, bx1 - 1 }) {
+                    size_t i = static_cast<size_t>(y) * W + size_t(x);
+                    float vx = bwd.data[i * 2 + 0];
+                    float vy = bwd.data[i * 2 + 1];
+                    if (!std::isfinite(vx) || !std::isfinite(vy)) { totalNans++; continue; }
+                    if (std::hypot(vx, vy) > 0.25f) borderLeak++;
+                    borderTotal++;
+                }
+            }
+
+            double bgEpeSum = 0.0;
+            size_t bgCnt    = 0;
+            for (uint32_t y = 230; y < H - 24; ++y) {
+                for (uint32_t x = 48; x < W - 48; ++x) {
+                    size_t i = static_cast<size_t>(y) * W + x;
+                    bgEpeSum += std::hypot(double(bwd.data[i * 2 + 0]) - (-14.0), double(bwd.data[i * 2 + 1]));
+                    bgCnt++;
+                }
+            }
+
+            double leakPct = 100.0 * double(borderLeak) / double(std::max<size_t>(borderTotal, 1));
+            double bgEpe   = bgEpeSum / double(std::max<size_t>(bgCnt, 1));
+            worstLeakPct = std::max(worstLeakPct, leakPct);
+            worstBgEpe   = std::max(worstBgEpe, bgEpe);
+        }
+    }
+
+    std::cout << "[TEST v0.4.1 1D Static HUD Border Under Parallel Pan] worst_border_leak=" << worstLeakPct
+              << "% worst_bg_epe=" << worstBgEpe << " nans=" << totalNans << "\n";
+    return (totalNans == 0) && (worstLeakPct < 2.0) && (worstBgEpe < 0.65);
+}
+
+// v0.4.1 regression test (2): L2-aliased 6px checkerboard patch (1/8 of frame, surrounded by stationary
+// textured detail) under Halton(2,3) sub-pixel TAA shimmer on Balanced presets (dis_pp_balanced &
+// cpm_lk_balanced) must keep steady-state false-motion (>0.25 px) < 1.5% full-frame & < 3.0% inside patch!
+bool TestCheckerboardHaltonShimmerBalanced(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
+    const uint32_t W = 480;
+    const uint32_t H = 270;
+    const uint32_t OW = W * 2u;
+    const uint32_t OH = H * 2u;
+
+    auto halton = [](int index, int base) -> float {
+        float f = 1.0f, r = 0.0f;
+        int i = index;
+        while (i > 0) {
+            f /= float(base);
+            r += f * float(i % base);
+            i /= base;
+        }
+        return r;
+    };
+
+    // Build 2x oversampled master canvas: bottom-left 1/8 patch (x < OW/4, y >= OH/2) is a crisp
+    // 6px-period checkerboard (aliases at L2 1/4x to a 12px beat wave); remainder is high-frequency
+    // stationary wire-fence / brick-mortar / stripe detail so macro TAA shimmer exceeds flickerFloor > 0.020
+    // while global scene motion remains macro-stationary.
+    std::vector<float> canvas(static_cast<size_t>(OW) * OH);
+    for (uint32_t y = 0; y < OH; ++y) {
+        for (uint32_t x = 0; x < OW; ++x) {
+            if (y >= OH / 2u && x < OW / 4u) {
+                bool white = (((x / 6u) + (y / 6u)) & 1u) != 0u;
+                canvas[static_cast<size_t>(y) * OW + x] = white ? (235.0f / 255.0f) : (25.0f / 255.0f);
+            } else if (y >= OH / 2u && x < OW / 2u) {
+                // High-frequency horizontal Moire stripes
+                bool hi = ((y / 4u) & 1u) != 0u;
+                canvas[static_cast<size_t>(y) * OW + x] = hi ? (235.0f / 255.0f) : (20.0f / 255.0f);
+            } else if (y < OH / 2u) {
+                // Crisp diagonal wire fence grid
+                uint32_t d1 = (x + y) % 14u;
+                uint32_t d2 = (x + OH - y) % 14u;
+                bool wire = (d1 < 2u || d2 < 2u);
+                canvas[static_cast<size_t>(y) * OW + x] = wire ? (228.0f / 255.0f) : (48.0f / 255.0f);
+            } else {
+                // Fine textured brick/mortar pattern
+                float n1 = ValueNoise2D(float(x) * 0.12f, float(y) * 0.12f, 311u);
+                float n2 = ValueNoise2D(float(x) * 0.35f, float(y) * 0.35f, 613u);
+                bool mortar = ((y % 12u) < 2u) || (((x + ((y / 12u) & 1u) * 12u) % 24u) < 2u);
+                float base = 0.35f + 0.35f * n1 + 0.25f * n2;
+                canvas[static_cast<size_t>(y) * OW + x] = mortar ? (base * 0.25f) : base;
+            }
+        }
+    }
+
+    auto sampleBilinear = [&](float fx, float fy) -> float {
+        float cx = std::clamp(fx, 0.0f, float(OW - 1u));
+        float cy = std::clamp(fy, 0.0f, float(OH - 1u));
+        int x0 = int(std::floor(cx));
+        int y0 = int(std::floor(cy));
+        int x1 = std::min(x0 + 1, int(OW - 1u));
+        int y1 = std::min(y0 + 1, int(OH - 1u));
+        float tx = cx - float(x0);
+        float ty = cy - float(y0);
+        float c00 = canvas[static_cast<size_t>(y0) * OW + size_t(x0)];
+        float c10 = canvas[static_cast<size_t>(y0) * OW + size_t(x1)];
+        float c01 = canvas[static_cast<size_t>(y1) * OW + size_t(x0)];
+        float c11 = canvas[static_cast<size_t>(y1) * OW + size_t(x1)];
+        return (c00 * (1.0f - tx) + c10 * tx) * (1.0f - ty) + (c01 * (1.0f - tx) + c11 * tx) * ty;
+    };
+
+    // Pre-generate 8 Halton(2,3) jittered frames (t=0..7; t=4 & t=7 hit peak delta-jx = -0.525 px).
+    std::vector<std::vector<uint8_t>> frames(8);
+    std::vector<float> tmpLuma(static_cast<size_t>(W) * H);
+    for (int t = 0; t < 8; ++t) {
+        float jx = (halton(t + 1, 2) - 0.5f) * 0.70f;
+        float jy = (halton(t + 1, 3) - 0.5f) * 0.70f;
+        float exposure = 1.0f + 0.03f * std::sin(2.1f * float(t) + 0.4f);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                tmpLuma[static_cast<size_t>(y) * W + x] =
+                    sampleBilinear((float(x) + jx) * 2.0f, (float(y) + jy) * 2.0f);
+            }
+        }
+        frames[t].resize(static_cast<size_t>(W) * H * 4u);
+        for (uint32_t y = 0; y < H; ++y) {
+            for (uint32_t x = 0; x < W; ++x) {
+                float v = tmpLuma[static_cast<size_t>(y) * W + x];
+                // Alternating subtle TAA sharpening pulse on odd frames
+                if ((t & 1) != 0) {
+                    uint32_t xm = (x > 0u) ? (x - 1u) : 0u;
+                    uint32_t xp = (x + 1u < W) ? (x + 1u) : (W - 1u);
+                    uint32_t ym = (y > 0u) ? (y - 1u) : 0u;
+                    uint32_t yp = (y + 1u < H) ? (y + 1u) : (H - 1u);
+                    float blur = 0.25f * (tmpLuma[static_cast<size_t>(y) * W + xm] +
+                                          tmpLuma[static_cast<size_t>(y) * W + xp] +
+                                          tmpLuma[static_cast<size_t>(ym) * W + x] +
+                                          tmpLuma[static_cast<size_t>(yp) * W + x]);
+                    v = v + 0.45f * (v - blur);
+                }
+                uint8_t u8 = ClampU8(v * exposure);
+                size_t idx = (static_cast<size_t>(y) * W + x) * 4u;
+                frames[t][idx + 0] = u8;
+                frames[t][idx + 1] = u8;
+                frames[t][idx + 2] = u8;
+                frames[t][idx + 3] = 255u;
+            }
+        }
+    }
+
+    const laminar::Backend checkBackends[2] = { laminar::Backend::DisPP, laminar::Backend::CpmLk };
+    double maxFullFpr[2]  = { 0.0, 0.0 };
+    double maxPatchFpr[2] = { 0.0, 0.0 };
+    size_t totalNans      = 0;
+
+    for (int bi = 0; bi < 2; ++bi) {
+        laminar::Config cfg{};
+        cfg.width   = W;
+        cfg.height  = H;
+        cfg.backend = checkBackends[bi];
+        cfg.preset  = laminar::Preset::Balanced;
+
+        laminar::Engine engine;
+        if (!engine.Initialize(dev, ctx, cfg)) return false;
+
+        std::string err;
+        for (int t = 0; t < 8; ++t) {
+            ComPtr<ID3D11Texture2D> tex;
+            ComPtr<ID3D11ShaderResourceView> srv;
+            if (!laminar::io::CreateTextureFromRgba8(dev, W, H, frames[t].data(), tex.GetAddressOf(), srv.GetAddressOf(), err)) return false;
+            laminar::FrameInput inp{};
+            inp.colorSrv = srv.Get();
+            if (!engine.Execute(inp)) return false;
+
+            if (t >= 2) {
+                laminar::io::FlowImage bwd;
+                if (!laminar::io::ReadbackFlowR16G16F(dev, ctx, engine.GetOutputView().flowBackwardTexture, bwd, err)) return false;
+                size_t fullAbove = 0, patchAbove = 0, patchTotal = 0;
+                const size_t N = static_cast<size_t>(W) * H;
+                for (uint32_t y = 0; y < H; ++y) {
+                    for (uint32_t x = 0; x < W; ++x) {
+                        size_t i = static_cast<size_t>(y) * W + x;
+                        float vx = bwd.data[i * 2 + 0];
+                        float vy = bwd.data[i * 2 + 1];
+                        if (!std::isfinite(vx) || !std::isfinite(vy)) { totalNans++; continue; }
+                        bool hot = (std::hypot(vx, vy) > 0.25f);
+                        if (hot) fullAbove++;
+                        if (y >= H / 2u + 12u && y < H - 12u && x >= 12u && x < W / 4u - 12u) {
+                            patchTotal++;
+                            if (hot) patchAbove++;
+                        }
+                    }
+                }
+                maxFullFpr[bi]  = std::max(maxFullFpr[bi],  100.0 * double(fullAbove)  / double(N));
+                maxPatchFpr[bi] = std::max(maxPatchFpr[bi], 100.0 * double(patchAbove) / double(std::max<size_t>(patchTotal, 1)));
+            }
+        }
+    }
+
+    std::cout << "[TEST v0.4.1 L2-Aliased 6px Checkerboard Halton Shimmer] dis_pp_bal_max=" << maxFullFpr[0]
+              << "% (cb_roi=" << maxPatchFpr[0] << "%) cpm_lk_bal_max=" << maxFullFpr[1]
+              << "% (cb_roi=" << maxPatchFpr[1] << "%) nans=" << totalNans << "\n";
+    return (totalNans == 0) && (maxFullFpr[0] < 1.5) && (maxFullFpr[1] < 1.5)
+        && (maxPatchFpr[0] < 3.0) && (maxPatchFpr[1] < 3.0);
+}
+
+// v0.4.1 determinism & version test: repeated runs on identical inputs must produce bit-identical FlowBackward.
 bool TestDeterminismAndVersion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
-    if (std::strcmp(laminar::kVersionString, "0.4.0") != 0) {
+    if (std::strcmp(laminar::kVersionString, "0.4.1") != 0) {
         std::cerr << "[FAIL] Unexpected version string: " << laminar::kVersionString << "\n";
         return false;
     }
@@ -1269,7 +1534,7 @@ bool TestDeterminismAndVersion(ID3D11Device* dev, ID3D11DeviceContext* ctx) {
     laminar::io::FlowImage runA, runB;
     if (!runOnce(runA) || !runOnce(runB)) return false;
     bool identical = (runA.data.size() == runB.data.size()) && (runA.data == runB.data);
-    std::cout << "[TEST v0.3.1 Determinism & Version] version=" << laminar::kVersionString
+    std::cout << "[TEST v0.4.1 Determinism & Version] version=" << laminar::kVersionString
               << " bit_identical=" << (identical ? "PASS" : "FAIL") << "\n";
     return identical;
 }
@@ -1319,6 +1584,8 @@ int main() {
     allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::DisPP, laminar::Preset::Quality);
     allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::CpmLk, laminar::Preset::Balanced);
     allOk &= TestDarkStaticTopBarDuringUiScroll(dev.Get(), ctx.Get(), laminar::Backend::CpmLk, laminar::Preset::Quality);
+    allOk &= TestStatic1dHudBorderUnderParallelPan(dev.Get(), ctx.Get());
+    allOk &= TestCheckerboardHaltonShimmerBalanced(dev.Get(), ctx.Get());
     allOk &= TestSceneCutInstantReset(dev.Get(), ctx.Get());
 
     if (!allOk) {

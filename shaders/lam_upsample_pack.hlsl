@@ -188,8 +188,8 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     float  mC         = length(centerFlow);
     float  maxSpread  = 0.0f;
     float  bgMaxMag   = mC;
-    uint   bgMovingCnt = (mC > 1.25f) ? 1u : 0u;
-    bool   hasLocalStaticAnchor = (mC < 1.0f);
+    uint   bgMovingCnt     = (mC > 1.25f) ? 1u : 0u;
+    uint   staticCoarseCnt = (mC < 1.0f)  ? 1u : 0u;
 
     [unroll]
     for (int ci = 0; ci < 4; ++ci) {
@@ -199,7 +199,7 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         maxSpread  = max(maxSpread, length(cv - centerFlow));
         bgMaxMag   = max(bgMaxMag, mag);
         if (mag > 1.25f) bgMovingCnt++;
-        if (mag < 1.0f)  hasLocalStaticAnchor = true;
+        if (mag < 1.0f)  staticCoarseCnt++;
     }
 
     // Warp-coherent early exit on smooth coherent moving interiors (~75-95% of pixels!):
@@ -208,7 +208,7 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     // all downstream stages (L0 polish, wideUniform, zero-snap, uiPersist, pan-rescue, flickerLock)
     // are provably no-ops -> skip finalPreSample & retire entire warp immediately!
     bool notMultiFrameStatic = (diff0 >= 0.020f) || (prev2Valid && diff2Y >= 0.022f);
-    if (maxSpread < 0.90f && !isDisocc && mC >= 2.65f && bgMovingCnt >= 5u && !hasLocalStaticAnchor
+    if (maxSpread < 0.90f && !isDisocc && mC >= 2.65f && bgMovingCnt >= 5u && staticCoarseCnt == 0u
         && prevUi < 0.18f && notMultiFrameStatic && meta.flickerFloor <= 0.020f) {
         float2 vFast = SanitizeFlow(g_coarseFlow.SampleLevel(g_linearClamp, fullUv, 0.0f)) * g_coarseToFullScale;
         float  vFastSq = dot(vFast, vFast);
@@ -220,12 +220,12 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     }
 
     // Keep physical +/-4 full-res px static HUD anchor reach identical between Quality (L1) and Balanced (L2).
-    if (!hasLocalStaticAnchor && g_coarseToFullScale.x < 3.0f && diff0 < 0.045f) {
+    if (staticCoarseCnt == 0u && g_coarseToFullScale.x < 3.0f && diff0 < 0.045f) {
         [loop]
         for (int ci2 = 0; ci2 < 4; ++ci2) {
             int2   cp2 = clamp(cCenter + kPatch4[ci2] * 2, int2(0, 0), maxCoarse);
             float2 cv2 = SanitizeFlow(g_coarseFlow.Load(int3(cp2, 0))) * g_coarseToFullScale;
-            if (length(cv2) < 1.0f) hasLocalStaticAnchor = true;
+            if (length(cv2) < 1.0f) staticCoarseCnt++;
         }
     }
 
@@ -312,7 +312,7 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             float  mag = length(cv);
             maxSpread  = max(maxSpread, length(cv - centerFlow));
             bgMaxMag   = max(bgMaxMag, mag);
-            if (mag < 1.0f) hasLocalStaticAnchor = true;
+            if (si >= 5 && mag < 1.0f) staticCoarseCnt++;
 
             float3 coarseCol = g_currCoarseCol.Load(int3(cp, 0)).rgb;
             float  colAff    = ColorDiffYCoCg(currFeat.rgb, coarseCol);
@@ -335,7 +335,7 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
                 ? (0.35f * photoR + 0.65f * colAff + 0.025f * spatDist + oobPen)
                 : (photoR + 0.24f * colAff + 0.008f * spatDist + oobPen + zeroHolePen);
 
-            float w = exp((hasLocalStaticAnchor ? -22.0f : -16.0f) * min(energy, 0.60f));
+            float w = exp((staticCoarseCnt > 0u ? -22.0f : -16.0f) * min(energy, 0.60f));
             smoothFlow += w * cv;
             smoothW    += w;
 
@@ -352,7 +352,7 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             }
         }
 
-        float spreadThr = hasLocalStaticAnchor ? 1.5f : max(1.8f, 0.25f * bgMaxMag);
+        float spreadThr = (staticCoarseCnt > 0u) ? 1.5f : max(1.8f, 0.25f * bgMaxMag);
         nearBoundary = (!isDisocc) && ((maxSpread > spreadThr) || (localEdge > 0.025f && mC < 0.50f && bgMaxMag > 1.5f));
 
         if (nearBoundary) {
@@ -364,12 +364,16 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
                 bool bestIsZero = (length(bestBV) < 0.5f);
                 bool altIsZero  = (length(altV)   < 0.5f);
                 if (bgMovingCnt >= 2u && bestIsZero != altIsZero) {
-                    // Majority moving coarse neighborhood: require genuine spatially coherent static HUD proof
-                    // (>= 2 static cross neighbors + strong 5-tap margin) so lone 1px dark speckles never snap!
-                    float eZero = bestIsZero ? bestBE : e;
-                    float eMov  = bestIsZero ? e      : bestBE;
-                    bool  staticWins = false;
-                    if (eZero < 0.045f && eMov > max(eZero * 1.45f, eZero + 0.025f)) {
+                    // Majority moving coarse neighborhood: require spatially coherent static HUD proof
+                    // (>= 2 static cross neighbors + strong 5-tap margin, or bit-identical crisp HUD border tie)
+                    // so lone dark moving speckles never snap while opaque 1-2px static borders lock cleanly.
+                    float  eZero = bestIsZero ? bestBE : e;
+                    float  eMov  = bestIsZero ? e      : bestBE;
+                    float2 vMov  = bestIsZero ? altV   : bestBV;
+                    bool   staticWins = (eZero < 0.004f) && (diff0 < 0.004f) && (localEdge > 0.16f)
+                                     && (globalMag > 2.5f) && (eMov >= eZero)
+                                     && (staticCoarseCnt >= 2u || length(vMov - globalMv) > 2.0f);
+                    if (!staticWins && eZero < 0.045f && eMov > max(eZero * 1.45f, eZero + 0.025f)) {
                         staticWins = (CountStaticCrossNbrs(p, lx, ly, maxL0, 0.032f) >= 2u);
                     }
                     if (bestIsZero && !staticWins) { bestBE = e; bestBV = altV; }
@@ -407,7 +411,10 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
             if (bestRE1 < 1e20f) {
                 float e = EvalFull5TapPhoto(p, lx, ly, bestRV) + 0.002f;
                 if (bgMovingCnt >= 2u && length(bestBV) < 0.5f && length(bestRV) >= 1.25f) {
-                    bool staticWins = (bestBE < 0.045f) && (e > max(bestBE * 1.45f, bestBE + 0.025f));
+                    bool staticWins = ((bestBE < 0.004f) && (diff0 < 0.004f) && (localEdge > 0.16f)
+                                       && (globalMag > 2.5f) && (e >= bestBE)
+                                       && (staticCoarseCnt >= 2u || length(bestRV - globalMv) > 2.0f))
+                                   || ((bestBE < 0.045f) && (e > max(bestBE * 1.45f, bestBE + 0.025f)));
                     if (!staticWins) { bestBE = e; bestBV = bestRV; }
                 } else if (e < bestBE) {
                     bestBE = e; bestBV = bestRV;
@@ -598,6 +605,7 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         : (diff0 + 0.22f * abs(currFeat.w - prevSame.w));
     float texMask      = smoothstep(0.025f, 0.070f, localEdge);
 
+    bool hasLocalStaticAnchor = (staticCoarseCnt > 0u);
     bool movingNeighborhood = (bgMovingCnt >= 4u) && (!hasLocalStaticAnchor) && (vOutLen > 1.25f);
     bool crispBgMatch       = nearBoundary && (zeroRes > 0.045f) && (coarsePhotoR < 0.040f) && (coarsePhotoR < zeroRes * 0.65f);
     bool panRelax           = (panActive > 0.0f) && (prevUi < 0.48f);
@@ -645,23 +653,32 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     }
 
     // Multi-frame Static UI / HUD persistence update (opaque + semi-transparent overlays like minimap/subtitles).
-    // Requires genuine multi-frame stationarity (>= 3 frames via stepGain ~0.24 and threshold > 0.50)
-    // so a single-frame moving specular/shaded glitch NEVER latches sticky holes (H3), while semi-transparent
-    // HUD panels (alpha ~0.82-0.90) accumulate smoothly and lock cleanly by Frame 3!
+    // Preserves strict multi-frame confirmation (stepGain <= 0.42 < 0.50 -> never latches 1-frame moving glitches)
+    // while locking crisp bit-identical 1D static borders and anchored semi-transparent HUD panels by Frame 2.
     float staticProb     = 1.0f - smoothstep(0.012f, 0.032f, diff0);
-    float semiProb       = 1.0f - smoothstep(0.028f, 0.058f, diff0);
-    bool  boundedStatic2 = (!prev2Valid) || (diff2Y < 0.044f);
+    float semiProb       = 1.0f - smoothstep(0.032f, 0.068f, diff0);
+    bool  boundedStatic2 = (!prev2Valid) || (diff2Y < 0.048f);
     bool  hasMovingBg    = (bgMaxMag > 1.5f && bgMovingCnt >= 2u) || (globalMag > 2.0f);
 
     bool pan1DStripeTie      = (panActive > 0.5f) && (globalMag < 5.5f) && (coarseAux.a < 0.32f) && (coarsePhotoR <= zeroRes + 0.012f);
-    bool uiTexturedEvidence  = (localEdge > 0.025f) && (diff0 < 0.024f) && (!pan1DStripeTie)
-                            && (coarsePhotoR > zeroRes + 0.018f || vOutLen < 0.35f);
+    bool crispStaticEdgeTie  = (localEdge > 0.16f) && (diff0 < 0.004f) && (!prev2Valid || diff2Y < 0.004f)
+                            && (globalMag > 2.5f) && (!pan1DStripeTie) && (coarsePhotoR + 0.002f >= zeroRes)
+                            && (staticCoarseCnt >= 2u || length(vOut - globalMv) > 2.0f);
+    if (crispStaticEdgeTie) {
+        vOut    = float2(0.0f, 0.0f);
+        vOutLen = 0.0f;
+    }
+    bool uiTexturedEvidence  = ((localEdge > 0.025f) && (diff0 < 0.024f) && (!pan1DStripeTie)
+                            && (coarsePhotoR > zeroRes + 0.018f || vOutLen < 0.35f)) || crispStaticEdgeTie;
     bool uiFlatBoxEvidence   = (vOutLen < 0.35f) && (globalMag > 2.0f) && (!pan1DStripeTie)
                             && (diff0 < 0.028f) && boundedStatic2 && (!wideUniform);
     bool flatStaticHudHold   = (prevUi >= 0.18f) && (globalMag > 2.0f) && (diff0 < 0.008f) && (localEdge < 0.020f)
                             && boundedStatic2 && (!wideUniform) && (coarsePhotoR + 0.004f >= zeroRes);
-    bool semiTransEligible   = (!movingNeighborhood) && (!pan1DStripeTie) && ((mC < 0.75f) || (coarsePhotoR > zeroRes + 0.015f));
-    bool uiSemiTransEvidence = semiTransEligible && (globalMag > 2.5f) && (diff0 < 0.052f) && (diff0Y < 0.042f)
+    bool semiTransBoxAnchor  = (globalMag > 5.0f) && (staticCoarseCnt >= 2u);
+    bool semiTransEligible   = (!movingNeighborhood) && (!pan1DStripeTie)
+                            && ((mC < 0.75f) || (coarsePhotoR > zeroRes + 0.015f) || semiTransBoxAnchor);
+    float semiDiffCap        = semiTransBoxAnchor ? 0.058f : 0.052f;
+    bool uiSemiTransEvidence = semiTransEligible && (globalMag > 2.5f) && (diff0 < semiDiffCap) && (diff0Y < 0.048f)
                             && boundedStatic2 && (!wideUniform)
                             && (hasLocalStaticAnchor || prevUi > 0.20f);
     bool stationary2 = boundedStatic2 && (!isMonotonicDrift || (uiSemiTransEvidence && !crispBgMatch));
@@ -670,14 +687,20 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
                     && (oscScore < 0.35f);
 
     float uiPersist = prevUi;
-    if (diff0 > 0.062f || crispBgMatch || (isMonotonicDrift && !uiSemiTransEvidence)
-        || (movingNeighborhood && !flatStaticHudHold && (diff0 > 0.008f || coarsePhotoR + 0.004f < zeroRes))) {
+    bool semiHoldGlitch = (prevUi > 0.50f) && (!movingNeighborhood) && semiTransBoxAnchor && (diff0 < 0.085f) && (!crispBgMatch);
+    if (semiHoldGlitch && diff0 >= semiDiffCap) {
+        uiPersist = max(0.0f, prevUi - 0.18f);
+    } else if (diff0 > 0.068f || crispBgMatch || (isMonotonicDrift && !uiSemiTransEvidence)
+        || (movingNeighborhood && !flatStaticHudHold && !crispStaticEdgeTie && (diff0 > 0.008f || coarsePhotoR + 0.004f < zeroRes))) {
         uiPersist = 0.0f;
     } else if (uiCandidate) {
-        float probUse = (uiTexturedEvidence || uiFlatBoxEvidence || flatStaticHudHold) ? staticProb : semiProb;
+        float probUse = uiSemiTransEvidence
+            ? max(staticProb, semiProb)
+            : staticProb;
         if (probUse > 0.22f) {
             float edgeBoost = 1.0f + 0.15f * currFeat.w;
-            float stepGain  = 0.24f;
+            float stepGain  = (crispStaticEdgeTie || (uiSemiTransEvidence && semiTransBoxAnchor && !flatStaticHudHold))
+                ? 0.42f : 0.24f;
             uiPersist = saturate(prevUi + stepGain * probUse * edgeBoost);
         } else {
             uiPersist = max(0.0f, prevUi - 0.28f);
@@ -689,9 +712,9 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     }
 
     // Lock confirmed multi-frame static UI pixels strictly to (0,0) (opaque HUD bars & semi-transparent minimap).
-    bool lockedUi = (uiPersist > 0.50f) && (diff0 < 0.052f) && stationary2 && (!crispBgMatch)
-                 && (!movingNeighborhood || flatStaticHudHold || (diff0 < 0.018f && coarsePhotoR > zeroRes + 0.040f))
-                 && (flatStaticHudHold
+    bool lockedUi = (uiPersist > 0.50f) && (diff0 < semiDiffCap) && stationary2 && (!crispBgMatch)
+                 && (!movingNeighborhood || flatStaticHudHold || crispStaticEdgeTie || (diff0 < 0.018f && coarsePhotoR > zeroRes + 0.040f))
+                 && (flatStaticHudHold || crispStaticEdgeTie
                      || (uiSemiTransEvidence && globalMag > 5.0f && !movingNeighborhood)
                      || coarsePhotoR + 0.004f >= zeroRes * 0.85f
                      || vOutLen < 0.40f);
@@ -699,6 +722,11 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
         vOut    = float2(0.0f, 0.0f);
         vOutLen = 0.0f;
     }
+
+    // Evaluate L0 flicker-alias residual check before global-pan stall rescue so coarsePhotoR/zeroRes
+    // expire before the rescue texture-fetch register peak (keeps dcl_temps=29, zero spills).
+    bool macroFlickerAliasBad = (meta.flickerFloor > 0.020f) && (globalMag < 0.80f)
+                             && (coarsePhotoR > max(zeroRes * 0.32f, 0.04f));
 
     // Global-pan stall rescue for low-contrast & 1D-aperture moving non-UI pixels:
     // - Strictly better match at globalMv (eGlob + 0.002 < diff0) -> rescues low-contrast moving pixels.
@@ -726,9 +754,10 @@ void CS_UpsamplePack(uint3 gtid : SV_GroupThreadID, uint3 gid : SV_GroupID, uint
     }
 
     // Note: macro-stationary high-flicker regime (flickerFloor > 0.020 && globalMag < 0.80) locks ALL
-    // Halton period-2/period-3 shimmer frames cleanly; during camera pan or coherent moving neighborhoods,
-    // suppress wagon-wheel flickerLock on non-UI moving pixels so moving textures never falsely zero-lock!
-    bool globalFlickerRegime = (meta.flickerFloor > 0.020f) && (globalMag < 0.80f) && (length(vOut) < 1.50f);
+    // Halton period-2/period-3 shimmer frames cleanly (and catches L2-aliased 1.5..3px checkerboards at L0);
+    // during camera pan or coherent moving neighborhoods, suppress wagon-wheel flickerLock on non-UI pixels.
+    bool globalFlickerRegime = (meta.flickerFloor > 0.020f) && (globalMag < 0.80f)
+                            && ((length(vOut) < 1.50f) || (macroFlickerAliasBad && length(vOut) < 3.0f));
     bool allowOscLock        = !(panActive > 0.5f && prevUi < 0.48f) && (!movingNeighborhood);
     bool flickerLock         = (allowOscLock && prev2Valid && (oscScore > 0.52f) && (length(vOut) < 2.25f) && !isMonotonicDrift)
                              || globalFlickerRegime;
