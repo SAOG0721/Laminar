@@ -281,7 +281,7 @@ python bench/run_bench.py `
 | **[v0.3.0](docs/releases/v0.3.0.md)** | 已发布 | 不透明与半透明 HUD 锁定、`CPM-LK` 补帧跃升（`DLSS FG +22 分`）、全部 6 档在五大真实生产消费端全面超越所有 NVOF 与 AMDOF 档位 |
 | **[v0.2.0](docs/releases/v0.2.0.md)** | 已发布 | 多尺度测地平坦区传播（`S4` 动画 EPE 下降 `44%–65%`）、Quality 档 `auxL1` 同步、跨阶段瞬态纹理复用（1440p Balanced 显存 `< 78 MB`），以及首个 Tier 2 五大真实消费者评测 |
 | **[v0.1.0](docs/releases/v0.1.0.md)** | 已发布 | 首个净室 D3D11 SM 5.0 原型（`DIS++`、`CPM`、`CPM-LK`）、单帧切镜检测与 NVOF/AMDOF Tier 1 基准基线 |
-| **Magpie `0.7.2-beta3`** | 下一阶段 | 零破坏性无缝集成至 [Magpie Experimental（大力喜鹊）](https://github.com/SAOG0721/Magpie) 作为 **层流 OF（Laminar）** 6 档选项 |
+| **[Magpie Experimental v0.7.2](https://github.com/SAOG0721/Magpie/releases/tag/v0.7.2-experimental)** | **已发布** | 已原生集成至全量 11 个光流消费效果器，作为 **层流 OF（Laminar OF）** 提供 2 套求解器（`DIS++` 与 `CPM-LK`）× 3 档质量（`性能 / 均衡 / 质量`） |
 
 ## 净室声明与开源许可
 

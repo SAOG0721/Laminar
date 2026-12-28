@@ -281,7 +281,7 @@ python bench/run_bench.py `
 | **[v0.3.0](docs/releases/v0.3.0.md)** | Released | Opaque + semi-transparent HUD lock, `CPM-LK` FG uplift (`DLSS FG +22 pts`), and 6/6 presets beating all NVOF & AMDOF tiers across 5 real production consumers |
 | **[v0.2.0](docs/releases/v0.2.0.md)** | Released | Multi-scale geodesic flat-region propagation (`S4` anime EPE `-44%` to `-65%`), Quality `auxL1` sync, transient texture aliasing (`< 78 MB` @ 1440p Balanced), and first Tier 2 5-consumer benchmark |
 | **[v0.1.0](docs/releases/v0.1.0.md)** | Released | Initial clean-room D3D11 SM 5.0 prototype (`DIS++`, `CPM`, `CPM-LK`), 1-frame SCD, and Tier 1 benchmark baseline against NVOF/AMDOF |
-| **Magpie `0.7.2-beta3`** | Next | Drop-in native integration as **Laminar OF** (6-tier selector) in [Magpie Experimental](https://github.com/SAOG0721/Magpie) |
+| **[Magpie Experimental v0.7.2](https://github.com/SAOG0721/Magpie/releases/tag/v0.7.2-experimental)** | **Shipped** | Native integration across all 11 optical-flow consumers as **Laminar OF** — 2 solvers (`DIS++` & `CPM-LK`) × 3 quality tiers (`Performance / Balanced / Quality`) |
 
 ## Clean-Room & License
 
