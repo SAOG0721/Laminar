@@ -148,3 +148,89 @@ target_compile_definitions(laminar_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
 if(MSVC)
     target_compile_options(laminar_tests PRIVATE /W4 /permissive- /Zc:__cplusplus)
 endif()
+
+# Shared C-ABI SDK library (laminar.dll + import lib laminar.lib, static /MT CRT, 19 embedded cs_5_0 shaders)
+# Outputs to sdk_bin/ and sdk_lib/ to avoid colliding with the static archive lib/laminar.lib.
+add_library(laminar_shared SHARED
+    src/laminar_c.cpp
+    src/laminar_engine.cpp
+    src/laminar_shaders.cpp
+    src/laminar_shaders.h
+)
+add_dependencies(laminar_shared laminar_shaders)
+set_source_files_properties(src/laminar_c.cpp PROPERTIES OBJECT_DEPENDS "${LAMINAR_GENERATED_HEADERS}")
+target_include_directories(laminar_shared
+    PUBLIC
+        "${CMAKE_SOURCE_DIR}/include"
+    PRIVATE
+        "${CMAKE_SOURCE_DIR}/src"
+        "${GENERATED_SHADER_DIR}"
+)
+target_link_libraries(laminar_shared PRIVATE d3d11 dxgi)
+target_compile_definitions(laminar_shared PRIVATE LAMINAR_BUILD_SHARED NOMINMAX WIN32_LEAN_AND_MEAN)
+set_target_properties(laminar_shared PROPERTIES
+    OUTPUT_NAME "laminar"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk_bin"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk_lib"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/sdk_lib"
+)
+foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
+    set_target_properties(laminar_shared PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}/sdk_bin"
+        ARCHIVE_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}/sdk_lib"
+        LIBRARY_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}/sdk_lib"
+    )
+endforeach()
+if(MSVC)
+    set_target_properties(laminar_shared PROPERTIES
+        MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>"
+    )
+    target_compile_options(laminar_shared PRIVATE /W4 /permissive- /Zc:__cplusplus)
+endif()
+
+# CMake package config & SDK install rules (component: sdk)
+include(CMakePackageConfigHelpers)
+
+configure_package_config_file(
+    "${CMAKE_SOURCE_DIR}/cmake/LaminarConfig.cmake.in"
+    "${CMAKE_BINARY_DIR}/cmake/LaminarConfig.cmake"
+    INSTALL_DESTINATION "lib/cmake/Laminar"
+)
+write_basic_package_version_file(
+    "${CMAKE_BINARY_DIR}/cmake/LaminarConfigVersion.cmake"
+    VERSION "${PROJECT_VERSION}"
+    COMPATIBILITY SameMinorVersion
+)
+
+install(TARGETS laminar_shared
+    RUNTIME DESTINATION "bin" COMPONENT sdk
+    ARCHIVE DESTINATION "lib" COMPONENT sdk
+    LIBRARY DESTINATION "lib" COMPONENT sdk
+)
+install(FILES
+    "${CMAKE_SOURCE_DIR}/include/laminar/laminar_c.h"
+    DESTINATION "include/laminar"
+    COMPONENT sdk
+)
+install(FILES
+    "${CMAKE_BINARY_DIR}/cmake/LaminarConfig.cmake"
+    "${CMAKE_BINARY_DIR}/cmake/LaminarConfigVersion.cmake"
+    DESTINATION "lib/cmake/Laminar"
+    COMPONENT sdk
+)
+install(DIRECTORY
+    "${CMAKE_SOURCE_DIR}/examples/minimal_d3d11"
+    DESTINATION "examples"
+    COMPONENT sdk
+)
+install(FILES
+    "${CMAKE_SOURCE_DIR}/LICENSE"
+    DESTINATION "."
+    COMPONENT sdk
+)
+install(FILES
+    "${CMAKE_SOURCE_DIR}/docs/SDK_README.md"
+    DESTINATION "."
+    RENAME "README.md"
+    COMPONENT sdk
+)

@@ -1,0 +1,27 @@
+@PACKAGE_INIT@
+
+get_filename_component(_LAMINAR_SDK_ROOT "${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)
+set(_LAMINAR_INCLUDE_DIR "${_LAMINAR_SDK_ROOT}/include")
+set(_LAMINAR_IMPORT_LIB  "${_LAMINAR_SDK_ROOT}/lib/laminar.lib")
+set(_LAMINAR_RUNTIME_DLL "${_LAMINAR_SDK_ROOT}/bin/laminar.dll")
+
+set_and_check(Laminar_INCLUDE_DIR "${_LAMINAR_INCLUDE_DIR}")
+set_and_check(Laminar_LIBRARY "${_LAMINAR_IMPORT_LIB}")
+set_and_check(Laminar_RUNTIME_DLL "${_LAMINAR_RUNTIME_DLL}")
+
+if(NOT TARGET Laminar::laminar)
+    add_library(Laminar::laminar SHARED IMPORTED)
+    set_target_properties(Laminar::laminar PROPERTIES
+        IMPORTED_LOCATION             "${_LAMINAR_RUNTIME_DLL}"
+        IMPORTED_IMPLIB               "${_LAMINAR_IMPORT_LIB}"
+        INTERFACE_INCLUDE_DIRECTORIES "${_LAMINAR_INCLUDE_DIR}"
+        INTERFACE_LINK_LIBRARIES      "d3d11;dxgi"
+    )
+endif()
+
+unset(_LAMINAR_SDK_ROOT)
+unset(_LAMINAR_INCLUDE_DIR)
+unset(_LAMINAR_IMPORT_LIB)
+unset(_LAMINAR_RUNTIME_DLL)
+
+check_required_components(Laminar)

@@ -181,7 +181,51 @@ Evaluated across `S0` (sub-pixel & 40+ px multi-speed), `S1` (static HUD overlay
 
 ## Quick Start
 
-### 1. Build (Windows x64)
+### 0. Prebuilt C-ABI SDK (Recommended — Zero FXC / Zero CRT Dependency)
+
+Download **[`laminar-sdk-v0.5.0-win64.zip`](https://github.com/SAOG0721/Laminar/releases/download/v0.5.0/laminar-sdk-v0.5.0-win64.zip)** (~181 KB, checksums in [`SHA256SUMS.txt`](https://github.com/SAOG0721/Laminar/releases/download/v0.5.0/SHA256SUMS.txt)) from the [`v0.5.0` Release](https://github.com/SAOG0721/Laminar/releases/tag/v0.5.0):
+- **`bin/laminar.dll`** + **`lib/laminar.lib`** — pure x64 C-ABI library embedding all **19 compiled SM 5.0 (`cs_5_0`) compute shaders** with static `/MT` CRT (imports only `KERNEL32.dll`; usable from C, C++, Rust, C#, Zig with no FXC, no `.cso` files, and no MSVC runtime DLL mismatch).
+- **`include/laminar/laminar_c.h`** — self-contained pure C/C++ ABI header (`LAMINAR_ABI_VERSION = 1`).
+- **`lib/cmake/Laminar/`** — relocatable CMake package exporting `Laminar::laminar`.
+- **`examples/minimal_d3d11/`** — standalone D3D11 example verifying optical flow output and D3D11 Debug Layer cleanliness using only the extracted SDK folder.
+
+```cmake
+# Configure with: cmake -B build -DCMAKE_PREFIX_PATH="<path-to-laminar-sdk-v0.5.0-win64>"
+find_package(Laminar 0.5.0 REQUIRED)
+target_link_libraries(your_app PRIVATE Laminar::laminar)
+
+add_custom_command(TARGET your_app POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Laminar::laminar>"
+        "$<TARGET_FILE_DIR:your_app>")
+```
+
+```c
+#include <laminar/laminar_c.h>
+
+laminar_engine* engine = NULL;
+laminar_create(&engine);
+
+laminar_config cfg;
+laminar_default_config(&cfg);
+cfg.width   = srcWidth;
+cfg.height  = srcHeight;
+cfg.backend = LAMINAR_BACKEND_CPM_LK;   /* DIS_PP | CPM | CPM_LK */
+cfg.preset  = LAMINAR_PRESET_BALANCED;  /* FAST | BALANCED | QUALITY */
+laminar_initialize(engine, d3d11Device, d3d11Context, &cfg);
+
+laminar_frame_input in = { sizeof(in), LAMINAR_TRANSFER_SDR_GAMMA, 203.0f, 0u, colorSrv };
+if (laminar_execute(engine, &in) == LAMINAR_OK) {
+    laminar_motion_packet pkt;
+    laminar_get_output_view(engine, &pkt);
+    /* Borrowed pointers owned by engine — do NOT call Release(). */
+}
+laminar_destroy(engine);
+```
+
+To reproduce the SDK archive locally: `.\scripts\package_sdk.ps1` (outputs `dist/laminar-sdk-v0.5.0-win64.zip` and `dist/SHA256SUMS.txt`).
+
+### 1. Build from Source (Windows x64)
 
 Requirements: Visual Studio 2022 (MSVC C++20), CMake `>= 3.20`, Ninja (or MSBuild), Windows 10/11 SDK (`fxc.exe`), and any Direct3D 11 GPU.
 

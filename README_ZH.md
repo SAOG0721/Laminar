@@ -181,7 +181,51 @@ flowchart LR
 
 ## 快速上手
 
-### 1. 编译构建（Windows x64）
+### 0. 预编译 C-ABI SDK（推荐，零 FXC / 零 CRT 依赖）
+
+直接从 [`v0.5.0` Release](https://github.com/SAOG0721/Laminar/releases/tag/v0.5.0) 下载 **[`laminar-sdk-v0.5.0-win64.zip`](https://github.com/SAOG0721/Laminar/releases/download/v0.5.0/laminar-sdk-v0.5.0-win64.zip)**（约 181 KB，校验见 [`SHA256SUMS.txt`](https://github.com/SAOG0721/Laminar/releases/download/v0.5.0/SHA256SUMS.txt)）：
+- **`bin/laminar.dll`** + **`lib/laminar.lib`** — Windows x64 纯 C-ABI 动态库与导入库，内嵌全部 **19 个已编译 SM 5.0（`cs_5_0`）计算着色器**并采用静态 `/MT` CRT（仅依赖 `KERNEL32.dll`，无需装 FXC、无需外部 `.cso` 文件、无需匹配 MSVC CRT/STL ABI 版本，支持 C / C++ / Rust / C# / Zig 直接接入）。
+- **`include/laminar/laminar_c.h`** — 自包含纯 C/C++ ABI 公共头文件（`LAMINAR_ABI_VERSION = 1`）。
+- **`lib/cmake/Laminar/`** — 可重定位 CMake 配置文件，导出 `Laminar::laminar` imported target。
+- **`examples/minimal_d3d11/`** — 仅依赖解压后 SDK 目录即可独立编译运行的最小 D3D11 示例（含光流精度与 D3D11 Debug Layer 自检）。
+
+```cmake
+# 配置时传入：cmake -B build -DCMAKE_PREFIX_PATH="<解压后的 laminar-sdk-v0.5.0-win64 路径>"
+find_package(Laminar 0.5.0 REQUIRED)
+target_link_libraries(your_app PRIVATE Laminar::laminar)
+
+add_custom_command(TARGET your_app POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "$<TARGET_FILE:Laminar::laminar>"
+        "$<TARGET_FILE_DIR:your_app>")
+```
+
+```c
+#include <laminar/laminar_c.h>
+
+laminar_engine* engine = NULL;
+laminar_create(&engine);
+
+laminar_config cfg;
+laminar_default_config(&cfg);
+cfg.width   = srcWidth;
+cfg.height  = srcHeight;
+cfg.backend = LAMINAR_BACKEND_CPM_LK;   /* DIS_PP | CPM | CPM_LK */
+cfg.preset  = LAMINAR_PRESET_BALANCED;  /* FAST | BALANCED | QUALITY */
+laminar_initialize(engine, d3d11Device, d3d11Context, &cfg);
+
+laminar_frame_input in = { sizeof(in), LAMINAR_TRANSFER_SDR_GAMMA, 203.0f, 0u, colorSrv };
+if (laminar_execute(engine, &in) == LAMINAR_OK) {
+    laminar_motion_packet pkt;
+    laminar_get_output_view(engine, &pkt);
+    /* 返回的 D3D11 指针由引擎持有，请勿调用 Release()。 */
+}
+laminar_destroy(engine);
+```
+
+本地可复现打包命令：`.\scripts\package_sdk.ps1`（生成 `dist/laminar-sdk-v0.5.0-win64.zip` 与 `dist/SHA256SUMS.txt`）。
+
+### 1. 从源码编译构建（Windows x64）
 
 环境要求：Visual Studio 2022（MSVC C++20）、CMake `>= 3.20`、Ninja（或 MSBuild）、Windows 10/11 SDK（含 `fxc.exe`），以及任意支持 Direct3D 11 的显卡。
 
